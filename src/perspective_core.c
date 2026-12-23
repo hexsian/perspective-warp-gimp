@@ -7,12 +7,11 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <limits.h>
 
-PW_EXPORT int pw_core_abi (void) { return 5; }
+PW_EXPORT int pw_core_abi (void) { return 9; }
 
 /* Solve A x = b (8x8, Gaussian elimination with partial pivoting). */
 int
@@ -694,6 +693,27 @@ sample_bil_off (const float *src, int buf_h,
     }
 }
 
+/* sample_bil_off() for 4 channels, inlined into the interior-span loop. */
+static inline void
+sample_bil4 (const float *src, int bh, int bx, int by, int stride,
+             float fx, float fy, float *dst)
+{
+  float lx = fx - (float) bx, ly = fy - (float) by;
+  if (!(lx >= 0.0f)) lx = 0.0f; else if (lx > stride - 1) lx = (float) stride - 1;
+  if (!(ly >= 0.0f)) ly = 0.0f; else if (ly > bh - 1) ly = (float) bh - 1;
+  const int x0 = (int) lx, y0 = (int) ly;
+  const size_t dx = x0 + 1 < stride ? 4 : 0;
+  const size_t dy = y0 + 1 < bh ? (size_t) stride * 4 : 0;
+  const float ax = lx - x0, ay = ly - y0;
+  const float *p = &src[((size_t) y0 * stride + x0) * 4];
+  for (int c = 0; c < 4; c++)
+    {
+      const float a = p[c] + ax * (p[c + dx] - p[c]);
+      const float b = p[c + dy] + ax * (p[c + dy + dx] - p[c + dy]);
+      dst[c] = a + ay * (b - a);
+    }
+}
+
 int
 pw_warp_row (const PwVec2 *verts, int cols, int rows, double mesh_w,
              double mesh_h, double full_w, double full_h,
@@ -829,9 +849,9 @@ seg_dist2 (double ax, double ay, double bx, double by, double px, double py)
    negative outside (distance to the nearest edge LINE, so coverage ramps
    over one pixel across every edge). */
 static double
-quad_signed_dist (const PwQuad *q, double px, double py)
+sdist_pts (const double P[4][2], double px, double py)
 {
-  int sgn = quad_winding (&q->d[0]);
+  int sgn = quad_winding (P);
   if (sgn == 0)
     return -1e30;
 
@@ -840,8 +860,8 @@ quad_signed_dist (const PwQuad *q, double px, double py)
   for (int i = 0; i < 4; i++)
     {
       int j = (i + 1) & 3;
-      double ax = q->d[i][0], ay = q->d[i][1];
-      double bx = q->d[j][0], by = q->d[j][1];
+      double ax = P[i][0], ay = P[i][1];
+      double bx = P[j][0], by = P[j][1];
       double ex = bx - ax, ey = by - ay;
       double L = sqrt (ex * ex + ey * ey);
       if (L < 1e-12)
@@ -859,11 +879,43 @@ quad_signed_dist (const PwQuad *q, double px, double py)
   for (int i = 0; i < 4; i++)
     {
       int j = (i + 1) & 3;
-      double d2 = seg_dist2 (q->d[i][0], q->d[i][1],
-                             q->d[j][0], q->d[j][1], px, py);
+      double d2 = seg_dist2 (P[i][0], P[i][1],
+                             P[j][0], P[j][1], px, py);
       if (d2 < best) best = d2;
     }
   return -sqrt (best);
+}
+
+static double
+quad_signed_dist (const PwQuad *q, double px, double py)
+{
+  return sdist_pts (q->d, px, py);
+}
+
+/* Cover of the SOURCE quad for vacating: 1 at/inside its edge lines, ramping
+   to 0 over one pixel OUTSIDE (so adjacent source quads leave no residue). */
+static double
+vacate_cover (const PwQuad *q, double px, double py, double scale)
+{
+  double sd = sdist_pts (q->s, px, py) * scale;
+  double v = 1.0 + sd;
+  return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+}
+
+/* Replace-blend in premultiplied space, result stored non-premultiplied. */
+static void
+blend_pm (float *col, const float *s, double c)
+{
+  double ba = col[3], sa = s[3];
+  double oa = ba * (1.0 - c) + sa * c;
+  if (oa <= 1e-9)
+    {
+      col[3] = 0.0f;
+      return;
+    }
+  for (int k = 0; k < 3; k++)
+    col[k] = (float) ((col[k] * ba * (1.0 - c) + s[k] * sa * c) / oa);
+  col[3] = (float) oa;
 }
 
 int
@@ -876,9 +928,9 @@ pw_quad_prepare (PwQuad *q)
     for (int k = 0; k < 2; k++)
       if (!isfinite (q->s[i][k]) || !isfinite (q->d[i][k]))
         return -1;
-  if (quad_winding (&q->s[0]) == 0)
+  if (quad_winding (q->s) == 0)
     return -1; /* degenerate or non-convex source */
-  if (quad_winding (&q->d[0]) == 0)
+  if (quad_winding (q->d) == 0)
     return -1; /* degenerate or non-convex destination */
 
   double H[9];
@@ -894,42 +946,193 @@ pw_quad_prepare (PwQuad *q)
   return 0;
 }
 
-/* Backward-map one output row through n quads, composited in order. */
-int
-pw_quads_warp_row (const PwQuad *q, int n,
-                   double full_w, double full_h,
-                   const float *src, int src_w, int src_h, int channels,
-                   int src_x0, int src_y0, int src_stride,
-                   int buf_h,
-                   int oy, int out_w, int x_off, int y_off, float *dst_row)
+/* Backward-map one output row through n quads, composited in order.
+ *
+ * Fast path: the identity layer is a plain (clamped) copy -- the sample
+ * position is an exact integer, so bilinear == copy -- and every quad only
+ * touches the columns of its destination bbox (+ the 0.5 px AA band) on rows
+ * that intersect it. Results are identical to evaluating every quad at every
+ * pixel (verified against the reference implementation in the tests). */
+static int
+warp_row_impl (const PwQuad *q, int n,
+               double full_w, double full_h,
+               const float *src, int src_w, int src_h, int channels,
+               int src_x0, int src_y0, int src_stride, int buf_h,
+               const float *base, int base_x0, int base_y0, int base_stride,
+               int base_h,
+               int oy, int out_w, int x_off, int y_off, float *dst_row)
 {
-  if (!q || n < 0 || full_w <= 0.0 || full_h <= 0.0 ||
-      !src || src_w < 1 || src_h < 1 || channels < 1 ||
+  if ((!q && n > 0) || n < 0 || full_w <= 0.0 || full_h <= 0.0 ||
+      !src || !base || src_w < 1 || src_h < 1 || channels < 1 || channels > 4 ||
       src_x0 < 0 || src_y0 < 0 || src_stride < 1 || buf_h < 1 ||
+      base_x0 < 0 || base_y0 < 0 || base_stride < 1 || base_h < 1 ||
       oy < 0 || out_w < 1 || x_off < 0 || y_off < 0 || !dst_row)
     return -1;
 
-  double py = y_off + oy + 0.5;
+  const double py = y_off + oy + 0.5;
 
-  for (int ox = 0; ox < out_w; ox++)
+  /* Identity layer (read from the BASE buffer). */
+  {
+    int iy = y_off + oy - base_y0;
+    if (iy < 0) iy = 0; else if (iy > base_h - 1) iy = base_h - 1;
+    const float *srow = &base[(size_t) iy * base_stride * channels];
+    for (int ox = 0; ox < out_w; ox++)
+      {
+        int ix = x_off + ox - base_x0;
+        if (ix < 0) ix = 0; else if (ix > base_stride - 1) ix = base_stride - 1;
+        const float *p = &srow[(size_t) ix * channels];
+        float *d = &dst_row[(size_t) ox * channels];
+        for (int c = 0; c < channels; c++)
+          d[c] = p[c];
+      }
+  }
+
+  if (channels == 4)
+    for (int k = 0; k < n; k++)
+      {
+        const PwQuad *qq = &q[k];
+        if (!qq->ok || !qq->vacate)
+          continue;
+        double sminx = 1e30, smaxx = -1e30, sminy = 1e30, smaxy = -1e30;
+        for (int i = 0; i < 4; i++)
+          {
+            if (qq->s[i][0] < sminx) sminx = qq->s[i][0];
+            if (qq->s[i][0] > smaxx) smaxx = qq->s[i][0];
+            if (qq->s[i][1] < sminy) sminy = qq->s[i][1];
+            if (qq->s[i][1] > smaxy) smaxy = qq->s[i][1];
+          }
+        if (py < sminy - 1.0 || py > smaxy + 1.0)
+          continue;
+        int vx0 = (int) floor (sminx - 1.0 - x_off) - 1;
+        int vx1 = (int) ceil (smaxx + 1.0 - x_off) + 1;
+        if (vx0 < 0) vx0 = 0;
+        if (vx1 > out_w - 1) vx1 = out_w - 1;
+        for (int ox = vx0; ox <= vx1; ox++)
+          {
+            double v = vacate_cover (qq, x_off + ox + 0.5, py, 1.0);
+            if (v > 0.0)
+              dst_row[(size_t) ox * 4 + 3] *= (float) (1.0 - v);
+          }
+      }
+
+  for (int k = 0; k < n; k++)
     {
-      double px = x_off + ox + 0.5;
-      float *dst = &dst_row[(size_t) ox * channels];
+      const PwQuad *qq = &q[k];
+      if (!qq->ok)
+        continue; /* degenerate quads are skipped, like required_source */
 
-      /* Identity: the original image sample at the same location. */
-      float fx = (float) (px - 0.5), fy = (float) (py - 0.5);
-      sample_bil_off (src, buf_h, src_x0, src_y0, src_stride,
-                      channels, fx, fy, dst);
+      int sgn = quad_winding (qq->d);
+      if (sgn == 0)
+        continue;
 
-      for (int k = 0; k < n; k++)
+      double dminx = 1e30, dmaxx = -1e30, dminy = 1e30, dmaxy = -1e30;
+      for (int i = 0; i < 4; i++)
         {
-          const PwQuad *qq = &q[k];
-          if (!qq->ok)
-            continue; /* degenerate quads are skipped, like required_source */
-          double sd = quad_signed_dist (qq, px, py);
-          if (sd <= -0.5)
-            continue; /* outside the AA band */
-          double c = 0.5 + sd;
+          if (qq->d[i][0] < dminx) dminx = qq->d[i][0];
+          if (qq->d[i][0] > dmaxx) dmaxx = qq->d[i][0];
+          if (qq->d[i][1] < dminy) dminy = qq->d[i][1];
+          if (qq->d[i][1] > dmaxy) dmaxy = qq->d[i][1];
+        }
+      const double band = qq->vacate ? 1.0 : 0.5;
+      if (py < dminy - band - 1e-9 || py > dmaxy + band + 1e-9)
+        continue; /* whole row is outside this quad's AA band */
+
+      int ox0 = (int) floor (dminx - 1.0 - x_off) - 1;
+      int ox1 = (int) ceil (dmaxx + 1.0 - x_off) + 1;
+      if (ox0 < 0) ox0 = 0;
+      if (ox1 > out_w - 1) ox1 = out_w - 1;
+      if (ox0 > ox1)
+        continue;
+
+      /* Unit edge directions for the inside distance. */
+      double ex[4], ey[4], ax[4], ay[4];
+      int bad = 0;
+      for (int i = 0; i < 4; i++)
+        {
+          int j = (i + 1) & 3;
+          double dx = qq->d[j][0] - qq->d[i][0];
+          double dy = qq->d[j][1] - qq->d[i][1];
+          double L = sqrt (dx * dx + dy * dy);
+          if (L < 1e-12)
+            bad = 1;
+          ex[i] = dx / (L > 0 ? L : 1.0);
+          ey[i] = dy / (L > 0 ? L : 1.0);
+          ax[i] = qq->d[i][0];
+          ay[i] = qq->d[i][1];
+        }
+      if (bad)
+        continue;
+
+      /* Columns [in0, in1] lie at least 1 px inside every edge of this
+         (convex) quad: full coverage, so they need no distance test. */
+      int in0 = ox0, in1 = ox1;
+      for (int i = 0; i < 4; i++)
+        {
+          /* sgn * cross = k * px + b >= 1 */
+          const double k = -sgn * ey[i];
+          const double b = sgn * (ex[i] * (py - ay[i]) + ey[i] * ax[i]);
+          if (fabs (k) < 1e-12)
+            {
+              if (b < 1.0)
+                in1 = in0 - 1;
+              continue;
+            }
+          const double t = (1.0 - b) / k - x_off - 0.5;   /* column bound */
+          if (k > 0.0)
+            {
+              if (t > in0) in0 = t > ox1 ? ox1 + 1 : (int) ceil (t);
+            }
+          else if (t < in1)
+            in1 = t < ox0 ? ox0 - 1 : (int) floor (t);
+        }
+      if (channels != 4)
+        in1 = in0 - 1;
+
+      const double *Hi = qq->Hinv;
+      const double row_x = Hi[1] * py + Hi[2], row_y = Hi[4] * py + Hi[5];
+      const double row_w = Hi[7] * py + Hi[8];
+
+      for (int ox = ox0; ox <= ox1; ox++)
+        {
+          if (ox == in0 && in0 <= in1)
+            {
+              for (; ox <= in1; ox++)
+                {
+                  const double px = x_off + ox + 0.5;
+                  const double w = Hi[6] * px + row_w;
+                  if (fabs (w) < 1e-12)
+                    continue;
+                  const double iw = 1.0 / w;
+                  float *dst = &dst_row[(size_t) ox * 4];
+                  float samp[4];
+                  sample_bil4 (src, buf_h, src_x0, src_y0, src_stride,
+                               (float) ((Hi[0] * px + row_x) * iw - 0.5),
+                               (float) ((Hi[3] * px + row_y) * iw - 0.5), samp);
+                  if (!qq->vacate || samp[3] > 1e-9f)
+                    memcpy (dst, samp, sizeof samp);
+                  else
+                    dst[3] = 0.0f;
+                }
+              if (ox > ox1)
+                break;
+            }
+          const double px = x_off + ox + 0.5;
+          double m = 1e30;
+          for (int i = 0; i < 4; i++)
+            {
+              double cr = sgn * (ex[i] * (py - ay[i]) - ey[i] * (px - ax[i]));
+              if (cr < m) m = cr;
+            }
+          double sd;
+          if (m > 0.0)
+            sd = m;
+          else if (m <= -band)
+            continue; /* farther than the AA band from the edge line */
+          else
+            sd = quad_signed_dist (qq, px, py);
+          if (sd <= -band)
+            continue;
+          double c = (qq->vacate ? 1.0 : 0.5) + sd;
           if (c > 1.0) c = 1.0; else if (c < 0.0) c = 0.0;
 
           double w = qq->Hinv[6] * px + qq->Hinv[7] * py + qq->Hinv[8];
@@ -941,40 +1144,81 @@ pw_quads_warp_row (const PwQuad *q, int n,
           float samp[4];
           sample_bil_off (src, buf_h, src_x0, src_y0, src_stride,
                           channels, (float) sx, (float) sy, samp);
-          for (int ch = 0; ch < channels; ch++)
-            dst[ch] = (float) (dst[ch] * (1.0 - c) + samp[ch] * c);
+          float *dst = &dst_row[(size_t) ox * channels];
+          if (qq->vacate && channels == 4)
+            blend_pm (dst, samp, c);
+          else
+            for (int ch = 0; ch < channels; ch++)
+              dst[ch] = (float) (dst[ch] * (1.0 - c) + samp[ch] * c);
         }
     }
   return 0;
 }
 
-/* Smallest source rectangle covering every bilinear tap of the target ROI:
-   the ROI itself (identity pixels) unioned with the bboxes of all quads whose
-   destination bbox intersects the ROI, each grown by 2px for antialiasing. */
 int
-pw_quads_required_source (const PwQuad *q, int n,
-                         int src_w, int src_h,
-                         int roi_x, int roi_y, int roi_w, int roi_h,
-                         int *x0, int *y0, int *x1, int *y1)
+pw_quads_warp_row (const PwQuad *q, int n,
+                   double full_w, double full_h,
+                   const float *src, int src_w, int src_h, int channels,
+                   int src_x0, int src_y0, int src_stride,
+                   int buf_h,
+                   int oy, int out_w, int x_off, int y_off, float *dst_row)
 {
-  if (!q || !x0 || !y0 || !x1 || !y1 ||
-      n < 0 || src_w < 1 || src_h < 1 ||
-      roi_w < 1 || roi_h < 1) return -1;
+  return warp_row_impl (q, n, full_w, full_h, src, src_w, src_h, channels,
+                        src_x0, src_y0, src_stride, buf_h,
+                        src, src_x0, src_y0, src_stride, buf_h,
+                        oy, out_w, x_off, y_off, dst_row);
+}
 
-  /* Identity pixels: the ROI itself. */
-  int rx0 = roi_x, ry0 = roi_y, rx1 = roi_x + roi_w, ry1 = roi_y + roi_h;
-  if (rx0 < 0) rx0 = 0; else if (rx0 > src_w - 1) rx0 = src_w - 1;
-  if (ry0 < 0) ry0 = 0; else if (ry0 > src_h - 1) ry0 = src_h - 1;
-  if (rx1 < rx0 + 1) rx1 = rx0 + 1;
-  if (ry1 < ry0 + 1) ry1 = ry0 + 1;
-  int ax0 = rx0, ay0 = ry0, ax1 = rx1, ay1 = ry1;
+int
+pw_quads_warp_row2 (const PwQuad *q, int n,
+                    double full_w, double full_h,
+                    const float *src, int src_w, int src_h, int channels,
+                    int src_x0, int src_y0, int src_stride, int buf_h,
+                    const float *base, int base_x0, int base_y0,
+                    int base_stride, int base_h,
+                    int oy, int out_w, int x_off, int y_off, float *dst_row)
+{
+  return warp_row_impl (q, n, full_w, full_h, src, src_w, src_h, channels,
+                        src_x0, src_y0, src_stride, buf_h,
+                        base, base_x0, base_y0, base_stride, base_h,
+                        oy, out_w, x_off, y_off, dst_row);
+}
+
+/* Smallest source rectangle [x0,x1) x [y0,y1) covering every bilinear tap
+   used by the destination ROI.
+   - identity pixels: the ROI itself, grown by 1 px for the bilinear taps;
+   - per quad: the part of the quad's destination bbox (grown by the 0.5 px
+     antialiasing band) that overlaps the ROI pixel centres is mapped through
+     Hinv. Hinv's denominator is affine, so when it keeps one sign over that
+     rectangle the image of the rectangle is the convex hull of its four
+     corner images; otherwise (pole inside) the whole image is returned. */
+static int
+required_impl (const PwQuad *q, int n, int src_w, int src_h,
+               int roi_x, int roi_y, int roi_w, int roi_h,
+               int *x0, int *y0, int *x1, int *y1, int seed_roi)
+{
+  if ((!q && n > 0) || !x0 || !y0 || !x1 || !y1 ||
+      n < 0 || src_w < 1 || src_h < 1 || roi_w < 1 || roi_h < 1)
+    return -1;
+
+  long ax0 = (long) roi_x - 1, ay0 = (long) roi_y - 1;
+  long ax1 = (long) roi_x + roi_w + 1, ay1 = (long) roi_y + roi_h + 1;
+  int any = 0;
+  if (!seed_roi)
+    {
+      ax0 = ay0 = (long) 1 << 40;
+      ax1 = ay1 = -((long) 1 << 40);
+    }
+
+  const double cx0 = roi_x + 0.5, cy0 = roi_y + 0.5;
+  const double cx1 = roi_x + roi_w - 0.5, cy1 = roi_y + roi_h - 0.5;
 
   for (int i = 0; i < n; i++)
     {
       const PwQuad *qq = &q[i];
-      if (!qq->ok) continue;
+      if (!qq->ok)
+        continue;
 
-      /* Destination bbox (inclusive of the AA band). */
       double dminx = 1e30, dminy = 1e30, dmaxx = -1e30, dmaxy = -1e30;
       for (int k = 0; k < 4; k++)
         {
@@ -983,120 +1227,575 @@ pw_quads_required_source (const PwQuad *q, int n,
           if (qq->d[k][1] < dminy) dminy = qq->d[k][1];
           if (qq->d[k][1] > dmaxy) dmaxy = qq->d[k][1];
         }
-      /* Intersects the ROI (+2px AA band)? */
-      if (dmaxx + 0.5 < rx0 || dminx - 0.5 >= rx1 ||
-          dmaxy + 0.5 < ry0 || dminy - 0.5 >= ry1)
-        continue;
 
-      /* Slabs near a quad edge sample pixels just OUTSIDE the destination
-         quad, and H^{-1} can stretch that neighbourhood arbitrarily far for
-         thin slivers -- a constant margin is too small.  Map the corners of
-         the destination bbox (grown by 2px) through H^{-1}: for a convex
-         quad the image of that rectangle is bounded by its corner images,
-         unless the homography pole crosses it (then fall back to the whole
-         source image). */
-      double wx[4], wy[4]; /* w values at the four corners */
+      /* ROI pixel centres that can fall inside the quad or its AA band. */
+      double rx0 = dminx - 0.5 > cx0 ? dminx - 0.5 : cx0;
+      double ry0 = dminy - 0.5 > cy0 ? dminy - 0.5 : cy0;
+      double rx1 = dmaxx + 0.5 < cx1 ? dmaxx + 0.5 : cx1;
+      double ry1 = dmaxy + 0.5 < cy1 ? dmaxy + 0.5 : cy1;
+      if (rx0 > rx1 || ry0 > ry1)
+        continue;
+      rx0 -= 0.5; ry0 -= 0.5; rx1 += 0.5; ry1 += 0.5;
+      any = 1;
+
+      double cxs[4], cys[4], ws[4];
       int whole = 0;
       for (int k = 0; k < 4; k++)
         {
-          double px = (k & 1) ? dmaxx + 2.0 : dminx - 2.0;
-          double py = (k & 2) ? dmaxy + 2.0 : dminy - 2.0;
-          wx[k] = qq ? qq->Hinv[6] * px + qq->Hinv[7] * py + qq->Hinv[8] : 0.0;
-          wy[k] = qq ? qq->Hinv[2] * px + qq->Hinv[5] * py + qq->Hinv[8] : 0.0;
-          if (fabs (wx[k]) < 1e-9 || fabs (wy[k]) < 1e-9) whole = 1;
+          cxs[k] = (k & 1) ? rx1 : rx0;
+          cys[k] = (k & 2) ? ry1 : ry0;
+          ws[k] = qq->Hinv[6] * cxs[k] + qq->Hinv[7] * cys[k] + qq->Hinv[8];
+          if (!(fabs (ws[k]) > 1e-9))
+            whole = 1;
         }
-      if (!whole)
-        for (int k = 0; k < 4 && !whole; k++)
-          for (int m = k + 1; m < 4; m++)
-            if ((wx[k] > 0) != (wx[m] > 0) || (wy[k] > 0) != (wy[m] > 0))
-              whole = 1;
+      for (int k = 1; k < 4 && !whole; k++)
+        if ((ws[k] > 0.0) != (ws[0] > 0.0))
+          whole = 1;
       if (whole)
         {
           ax0 = 0; ay0 = 0; ax1 = src_w; ay1 = src_h;
           break;
         }
 
-      /* Source bbox of the quad corners (bilinear taps stay inside). */
       double sminx = 1e30, sminy = 1e30, smaxx = -1e30, smaxy = -1e30;
       for (int k = 0; k < 4; k++)
         {
-          if (qq->s[k][0] < sminx) sminx = qq->s[k][0];
-          if (qq->s[k][0] > smaxx) smaxx = qq->s[k][0];
-          if (qq->s[k][1] < sminy) sminy = qq->s[k][1];
-          if (qq->s[k][1] > smaxy) smaxy = qq->s[k][1];
-        }
-      /* Also map the grown destination-bbox corners through H^{-1}. */
-      for (int k = 0; k < 4; k++)
-        {
-          double px = (k & 1) ? dmaxx + 2.0 : dminx - 2.0;
-          double py = (k & 2) ? dmaxy + 2.0 : dminy - 2.0;
-          double w = qq->Hinv[6] * px + qq->Hinv[7] * py + qq->Hinv[8];
-          double sx = (qq->Hinv[0] * px + qq->Hinv[1] * py + qq->Hinv[2]) / w;
-          double sy = (qq->Hinv[3] * px + qq->Hinv[4] * py + qq->Hinv[5]) / w;
+          double sx = (qq->Hinv[0] * cxs[k] + qq->Hinv[1] * cys[k] + qq->Hinv[2]) / ws[k];
+          double sy = (qq->Hinv[3] * cxs[k] + qq->Hinv[4] * cys[k] + qq->Hinv[5]) / ws[k];
+          if (!isfinite (sx) || !isfinite (sy))
+            { whole = 1; break; }
           if (sx < sminx) sminx = sx;
           if (sx > smaxx) smaxx = sx;
           if (sy < sminy) sminy = sy;
           if (sy > smaxy) smaxy = sy;
         }
-      int bx0 = (int) floor (sminx - 2.5); /* 2px AA band + bilinear tap */
-      int by0 = (int) floor (sminy - 2.5);
-      int bx1 = (int) ceil (smaxx + 1.5);
-      int by1 = (int) ceil (smaxy + 1.5);
-      if (bx0 < ax0) ax0 = bx0;
-      if (by0 < ay0) ay0 = by0;
-      if (bx1 > ax1) ax1 = bx1;
-      if (by1 > ay1) ay1 = by1;
+      if (whole)
+        {
+          ax0 = 0; ay0 = 0; ax1 = src_w; ay1 = src_h;
+          break;
+        }
+      /* taps: floor(f) and floor(f)+1 with f = s - 0.5; plus a 1 px margin */
+      double bx0 = floor (sminx - 0.5) - 1.0, by0 = floor (sminy - 0.5) - 1.0;
+      double bx1 = floor (smaxx - 0.5) + 3.0, by1 = floor (smaxy - 0.5) + 3.0;
+      if (bx0 < -1e9) bx0 = -1e9;
+      if (by0 < -1e9) by0 = -1e9;
+      if (bx1 > 1e9) bx1 = 1e9;
+      if (by1 > 1e9) by1 = 1e9;
+      if ((long) bx0 < ax0) ax0 = (long) bx0;
+      if ((long) by0 < ay0) ay0 = (long) by0;
+      if ((long) bx1 > ax1) ax1 = (long) bx1;
+      if ((long) by1 > ay1) ay1 = (long) by1;
     }
 
+  if (!seed_roi && !any)
+    {                               /* no quad samples anything here */
+      *x0 = *y0 = *x1 = *y1 = 0;
+      return 0;
+    }
   if (ax0 < 0) ax0 = 0; else if (ax0 > src_w - 1) ax0 = src_w - 1;
   if (ay0 < 0) ay0 = 0; else if (ay0 > src_h - 1) ay0 = src_h - 1;
-  if (ax1 < ax0 + 1) ax1 = ax0 + 1; else if (ax1 > src_w) ax1 = src_w;
-  if (ay1 < ay0 + 1) ay1 = ay0 + 1; else if (ay1 > src_h) ay1 = src_h;
+  if (ax1 > src_w) ax1 = src_w;
+  if (ay1 > src_h) ay1 = src_h;
+  if (ax1 < ax0 + 1) ax1 = ax0 + 1;
+  if (ay1 < ay0 + 1) ay1 = ay0 + 1;
 
-  *x0 = ax0; *y0 = ay0; *x1 = ax1; *y1 = ay1;
+  *x0 = (int) ax0; *y0 = (int) ay0; *x1 = (int) ax1; *y1 = (int) ay1;
   return 0;
 }
 
+int
+pw_quads_required_source (const PwQuad *q, int n, int src_w, int src_h,
+                          int roi_x, int roi_y, int roi_w, int roi_h,
+                          int *x0, int *y0, int *x1, int *y1)
+{
+  return required_impl (q, n, src_w, src_h, roi_x, roi_y, roi_w, roi_h,
+                        x0, y0, x1, y1, 1);
+}
+
+int
+pw_quads_required_samples (const PwQuad *q, int n, int src_w, int src_h,
+                           int roi_x, int roi_y, int roi_w, int roi_h,
+                           int *x0, int *y0, int *x1, int *y1)
+{
+  return required_impl (q, n, src_w, src_h, roi_x, roi_y, roi_w, roi_h,
+                        x0, y0, x1, y1, 0);
+}
+
+/* Preview: the quads live in full-image coordinates (full_w x full_h); the
+   source buffer is the layer downscaled to src_w x src_h and the output has
+   the same size (out == src), so the quads are scaled into preview space and
+   the ordinary row warp is reused. */
 int
 pw_quads_render_preview (const PwQuad *q, int n, double full_w, double full_h,
                          const float *src, int src_w, int src_h, int channels,
                          int out_w, int out_h, uint32_t *dst, int dst_stride)
 {
-  if (!q || n < 1 || full_w <= 0.0 || full_h <= 0.0 ||
-      !src || src_w < 1 || src_h < 1 || channels < 1 ||
-      out_w < 1 || out_h < 1 || !dst || dst_stride < out_w)
+  if ((!q && n > 0) || n < 0 || !(full_w > 0.0) || !(full_h > 0.0) ||
+      !src || src_w < 1 || src_h < 1 || channels < 1 || channels > 4 ||
+      out_w != src_w || out_h != src_h || !dst || dst_stride < out_w)
     return -1;
 
-  float *row = malloc ((size_t) out_w * channels * sizeof (float));
-  if (!row)
-    return -1;
-
-  for (int oy = 0; oy < out_h; oy++)
+  PwQuad *sq = NULL;
+  if (n > 0)
     {
-      /* Whole-extent render: preview row maps to one extent-space row. */
-      double sy = full_h * (oy + 0.5) / out_h;
-      int iy = (int) floor (sy - 0.5);
-      if (iy < 0) iy = 0; else if (iy > src_h - 1) iy = src_h - 1;
-
-      if (pw_quads_warp_row (q, n, full_w, full_h, src, src_w, src_h,
-                             channels, 0, iy, src_w, src_h,
-                             oy, out_w, 0, 0, row) != 0)
+      sq = malloc ((size_t) n * sizeof (PwQuad));
+      if (!sq)
+        return -1;
+      const double kx = (double) out_w / full_w, ky = (double) out_h / full_h;
+      for (int i = 0; i < n; i++)
         {
-          free (row);
-          return -1;
-        }
-
-      uint32_t *out = dst + (size_t) oy * dst_stride;
-      for (int ox = 0; ox < out_w; ox++)
-        {
-          const float *p = &row[(size_t) ox * channels];
-          float a = channels == 4 ? p[3] : 1.0f;
-          if (!(a >= 0.0f)) a = 0.0f; else if (a > 1.0f) a = 1.0f;
-          out[ox] = (clut (a) << 24) | (clut (p[0] * a) << 16) |
-                    (clut (p[1] * a) << 8) | clut (p[2] * a);
+          sq[i] = q[i];
+          for (int k = 0; k < 4; k++)
+            {
+              sq[i].s[k][0] *= kx; sq[i].s[k][1] *= ky;
+              sq[i].d[k][0] *= kx; sq[i].d[k][1] *= ky;
+            }
+          if (q[i].ok)
+            pw_quad_prepare (&sq[i]);
+          else
+            sq[i].ok = 0;
         }
     }
 
-  free (row);
+  int failed = 0;
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+  {
+    float *row = malloc ((size_t) out_w * channels * sizeof (float));
+    if (!row)
+      {
+#ifdef _OPENMP
+#pragma omp critical (pw_failed)   /* OpenMP 2.0 (MSVC) has no atomic write */
+#endif
+        failed = 1;
+      }
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 8)
+#endif
+    for (int oy = 0; oy < out_h; oy++)
+      {
+        if (!row)
+          continue;
+        if (pw_quads_warp_row (sq, n, out_w, out_h, src, src_w, src_h,
+                               channels, 0, 0, src_w, src_h, oy, out_w, 0, 0,
+                               row) != 0)
+          continue;
+
+        uint32_t *out = dst + (size_t) oy * dst_stride;
+        for (int ox = 0; ox < out_w; ox++)
+          {
+            const float *p = &row[(size_t) ox * channels];
+            float a = channels == 4 ? p[3] : 1.0f;
+            if (!(a >= 0.0f)) a = 0.0f; else if (a > 1.0f) a = 1.0f;
+            out[ox] = (clut (a) << 24) | (clut (p[0] * a) << 16) |
+                      (clut (p[1] * a) << 8) | clut (p[2] * a);
+          }
+      }
+    free (row);
+  }
+
+  free (sq);
+  return failed ? -1 : 0;
+}
+
+/* Area-averaged (box) downscale of a packed float image, W x H -> pw x ph.
+ * With 4 channels the colour is alpha-weighted, so transparent pixels do not
+ * darken or tint the result. Used for the editor preview of large layers:
+ * much better than nearest-neighbour decimation. Returns 0, or -1 on bad
+ * arguments. */
+PW_EXPORT int
+pw_downscale_float (const float *src, int W, int H, int channels,
+                    float *dst, int pw, int ph)
+{
+  if (!src || !dst || W < 1 || H < 1 || pw < 1 || ph < 1
+      || channels < 1 || channels > 4)
+    return -1;
+  if (pw == W && ph == H)
+    {
+      memcpy (dst, src, (size_t) W * H * channels * sizeof (float));
+      return 0;
+    }
+  const double sx = (double) W / pw, sy = (double) H / ph;
+  for (int oy = 0; oy < ph; oy++)
+    {
+      double y0 = oy * sy, y1 = (oy + 1) * sy;
+      int iy0 = (int) floor (y0), iy1 = (int) ceil (y1);
+      if (iy1 > H)
+        iy1 = H;
+      for (int ox = 0; ox < pw; ox++)
+        {
+          double x0 = ox * sx, x1 = (ox + 1) * sx;
+          int ix0 = (int) floor (x0), ix1 = (int) ceil (x1);
+          if (ix1 > W)
+            ix1 = W;
+          double acc[4] = { 0, 0, 0, 0 }, wsum = 0, asum = 0;
+          for (int y = iy0; y < iy1; y++)
+            {
+              double wy = fmin (y + 1.0, y1) - fmax ((double) y, y0);
+              if (wy <= 0)
+                continue;
+              const float *row = src + (size_t) y * W * channels;
+              for (int x = ix0; x < ix1; x++)
+                {
+                  double wx = fmin (x + 1.0, x1) - fmax ((double) x, x0);
+                  if (wx <= 0)
+                    continue;
+                  double w = wx * wy;
+                  const float *p = row + (size_t) x * channels;
+                  wsum += w;
+                  if (channels == 4)
+                    {
+                      double a = p[3] * w;
+                      asum += a;
+                      acc[0] += p[0] * a;
+                      acc[1] += p[1] * a;
+                      acc[2] += p[2] * a;
+                      acc[3] += a;
+                    }
+                  else
+                    for (int c = 0; c < channels; c++)
+                      acc[c] += p[c] * w;
+                }
+            }
+          float *o = dst + ((size_t) oy * pw + ox) * channels;
+          if (wsum <= 0)
+            {
+              for (int c = 0; c < channels; c++)
+                o[c] = 0.0f;
+              continue;
+            }
+          if (channels == 4)
+            {
+              for (int c = 0; c < 3; c++)
+                o[c] = asum > 0 ? (float) (acc[c] / asum) : 0.0f;
+              o[3] = (float) (asum / wsum);
+            }
+          else
+            for (int c = 0; c < channels; c++)
+              o[c] = (float) (acc[c] / wsum);
+        }
+    }
+  return 0;
+}
+
+
+/* ------------------------------------------------------------------ *
+ * View renderer (ABI 7): render the VISIBLE region at screen resolution.
+ * ------------------------------------------------------------------ */
+
+/* Catmull-Rom weights for the 4 taps around a sample, t in [0,1). */
+static void
+cr_weights (float t, float w[4])
+{
+  float t2 = t * t, t3 = t2 * t;
+  w[0] = -0.5f * t3 + t2 - 0.5f * t;
+  w[1] = 1.5f * t3 - 2.5f * t2 + 1.0f;
+  w[2] = -1.5f * t3 + 2.0f * t2 + 0.5f * t;
+  w[3] = 0.5f * t3 - 0.5f * t2;
+}
+
+/* Bicubic (Catmull-Rom) sample at buffer-local continuous coordinates
+   (pixel centres on integers), edge-clamped to the buffer. */
+static void
+sample_cubic (const float *src, int bw, int bh, int channels,
+              float lx, float ly, float *dst)
+{
+  if (lx < 0.0f) lx = 0.0f; else if (lx > bw - 1) lx = (float) bw - 1;
+  if (ly < 0.0f) ly = 0.0f; else if (ly > bh - 1) ly = (float) bh - 1;
+  int x0 = (int) lx, y0 = (int) ly;
+  float wx[4], wy[4];
+  cr_weights (lx - x0, wx);
+  cr_weights (ly - y0, wy);
+  int xi[4], yi[4];
+  for (int k = 0; k < 4; k++)
+    {
+      int xx = x0 - 1 + k, yy = y0 - 1 + k;
+      xi[k] = xx < 0 ? 0 : (xx > bw - 1 ? bw - 1 : xx);
+      yi[k] = yy < 0 ? 0 : (yy > bh - 1 ? bh - 1 : yy);
+    }
+  float acc[4] = { 0, 0, 0, 0 };
+  for (int j = 0; j < 4; j++)
+    {
+      const float *rowp = &src[(size_t) yi[j] * bw * channels];
+      for (int i = 0; i < 4; i++)
+        {
+          float w = wx[i] * wy[j];
+          const float *p = &rowp[(size_t) xi[i] * channels];
+          for (int c = 0; c < channels; c++)
+            acc[c] += w * p[c];
+        }
+    }
+  for (int c = 0; c < channels; c++)
+    {
+      float v = acc[c];
+      dst[c] = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+    }
+}
+
+static void
+view_sample (const float *src, int bw, int bh, int channels, int cubic,
+             double lx, double ly, float *dst)
+{
+  if (cubic)
+    sample_cubic (src, bw, bh, channels, (float) lx, (float) ly, dst);
+  else
+    sample_bil_off (src, bh, 0, 0, bw, channels, (float) lx, (float) ly, dst);
+}
+
+int
+pw_quads_render_view_ex (const PwQuad *q, int n,
+                         const float *src, int src_w, int src_h, int channels,
+                         double src_x0, double src_y0, double ssc,
+                         double view_x, double view_y, double vs, int cubic,
+                         int out_w, int out_h, uint32_t *dst, int dst_stride,
+                         double img_w, double img_h)
+{
+  if ((!q && n > 0) || n < 0 || !src || src_w < 1 || src_h < 1 ||
+      channels < 1 || channels > 4 || !(ssc > 0.0) || !(vs > 0.0) ||
+      !isfinite (view_x) || !isfinite (view_y) || !isfinite (src_x0) ||
+      !isfinite (src_y0) || out_w < 1 || out_h < 1 || !dst ||
+      dst_stride < out_w)
+    return -1;
+
+  /* Per-quad destination bbox, grown by the AA band, in image space. */
+  double (*bb)[4] = NULL, (*sb)[4] = NULL;
+  if (n > 0)
+    {
+      bb = malloc ((size_t) n * sizeof *bb);
+      sb = malloc ((size_t) n * sizeof *sb);
+      if (!bb || !sb)
+        {
+          free (bb); free (sb);
+          return -1;
+        }
+      const double pad = 1.0 / vs + 1e-6;
+      for (int k = 0; k < n; k++)
+        {
+          double x0 = 1e30, y0 = 1e30, x1 = -1e30, y1 = -1e30;
+          for (int i = 0; i < 4; i++)
+            {
+              if (q[k].d[i][0] < x0) x0 = q[k].d[i][0];
+              if (q[k].d[i][0] > x1) x1 = q[k].d[i][0];
+              if (q[k].d[i][1] < y0) y0 = q[k].d[i][1];
+              if (q[k].d[i][1] > y1) y1 = q[k].d[i][1];
+            }
+          bb[k][0] = x0 - pad; bb[k][1] = y0 - pad;
+          bb[k][2] = x1 + pad; bb[k][3] = y1 + pad;
+          x0 = 1e30; y0 = 1e30; x1 = -1e30; y1 = -1e30;
+          for (int i = 0; i < 4; i++)
+            {
+              if (q[k].s[i][0] < x0) x0 = q[k].s[i][0];
+              if (q[k].s[i][0] > x1) x1 = q[k].s[i][0];
+              if (q[k].s[i][1] < y0) y0 = q[k].s[i][1];
+              if (q[k].s[i][1] > y1) y1 = q[k].s[i][1];
+            }
+          sb[k][0] = x0 - pad; sb[k][1] = y0 - pad;
+          sb[k][2] = x1 + pad; sb[k][3] = y1 + pad;
+        }
+    }
+
+  int failed = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 8)
+#endif
+  for (int oy = 0; oy < out_h; oy++)
+    {
+      double py = view_y + (oy + 0.5) / vs;
+      uint32_t *out = dst + (size_t) oy * dst_stride;
+      for (int ox = 0; ox < out_w; ox++)
+        {
+          double px = view_x + (ox + 0.5) / vs;
+          float col[4] = { 0, 0, 0, 1 };
+
+          view_sample (src, src_w, src_h, channels, cubic,
+                       px * ssc - 0.5 - src_x0, py * ssc - 0.5 - src_y0, col);
+
+          if (channels == 4 && img_w > 0.0 && img_h > 0.0)
+            {                       /* outside the layer: transparent */
+              double m = px < img_w - px ? px : img_w - px;
+              double m2 = py < img_h - py ? py : img_h - py;
+              if (m2 < m) m = m2;
+              double cov = 0.5 + m * vs;
+              if (cov < 1.0)
+                col[3] *= (float) (cov < 0.0 ? 0.0 : cov);
+            }
+
+          if (channels == 4)
+            for (int k = 0; k < n; k++)
+              {
+                const PwQuad *qq = &q[k];
+                if (!qq->ok || !qq->vacate)
+                  continue;
+                if (px < sb[k][0] || px > sb[k][2] ||
+                    py < sb[k][1] || py > sb[k][3])
+                  continue;
+                double v = vacate_cover (qq, px, py, vs);
+                if (v > 0.0)
+                  col[3] *= (float) (1.0 - v);
+              }
+
+          for (int k = 0; k < n; k++)
+            {
+              const PwQuad *qq = &q[k];
+              if (!qq->ok)
+                continue;
+              if (px < bb[k][0] || px > bb[k][2] ||
+                  py < bb[k][1] || py > bb[k][3])
+                continue;
+              double sd = quad_signed_dist (qq, px, py) * vs; /* screen px */
+              if (sd <= (qq->vacate ? -1.0 : -0.5))
+                continue;
+              double c = (qq->vacate ? 1.0 : 0.5) + sd;
+              if (c > 1.0) c = 1.0; else if (c < 0.0) c = 0.0;
+
+              double w = qq->Hinv[6] * px + qq->Hinv[7] * py + qq->Hinv[8];
+              if (fabs (w) < 1e-12)
+                continue;
+              double sx = (qq->Hinv[0] * px + qq->Hinv[1] * py + qq->Hinv[2]) / w;
+              double sy = (qq->Hinv[3] * px + qq->Hinv[4] * py + qq->Hinv[5]) / w;
+
+              float samp[4] = { 0, 0, 0, 1 };
+              view_sample (src, src_w, src_h, channels, cubic,
+                           sx * ssc - 0.5 - src_x0, sy * ssc - 0.5 - src_y0,
+                           samp);
+              if (qq->vacate && channels == 4)
+                blend_pm (col, samp, c);
+              else
+                for (int ch = 0; ch < channels; ch++)
+                  col[ch] = (float) (col[ch] * (1.0 - c) + samp[ch] * c);
+            }
+
+          float a = channels == 4 ? col[3] : 1.0f;
+          if (!(a >= 0.0f)) a = 0.0f; else if (a > 1.0f) a = 1.0f;
+          out[ox] = (clut (a) << 24) | (clut (col[0] * a) << 16) |
+                    (clut (col[1] * a) << 8) | clut (col[2] * a);
+        }
+    }
+  free (bb);
+  free (sb);
+  return failed ? -1 : 0;
+}
+
+int
+pw_quads_render_view (const PwQuad *q, int n,
+                      const float *src, int src_w, int src_h, int channels,
+                      double src_x0, double src_y0, double ssc,
+                      double view_x, double view_y, double vs, int cubic,
+                      int out_w, int out_h, uint32_t *dst, int dst_stride)
+{
+  return pw_quads_render_view_ex (q, n, src, src_w, src_h, channels, src_x0,
+                                  src_y0, ssc, view_x, view_y, vs, cubic,
+                                  out_w, out_h, dst, dst_stride, 0.0, 0.0);
+}
+
+/* ---------------------------------------------------------------------------
+ * Layer stack compositor for the editor (layers below + edited + above).
+ * ------------------------------------------------------------------------- */
+
+/* All four 8-bit channels of p * a / 255 (rounded), two at a time. */
+static inline uint32_t
+scale_px (uint32_t p, uint32_t a)
+{
+  uint32_t rb = (p & 0x00ff00ffu) * a + 0x00800080u;
+  uint32_t ag = ((p >> 8) & 0x00ff00ffu) * a + 0x00800080u;
+  rb = ((rb + ((rb >> 8) & 0x00ff00ffu)) >> 8) & 0x00ff00ffu;
+  ag = (ag + ((ag >> 8) & 0x00ff00ffu)) & 0xff00ff00u;
+  return rb | ag;
+}
+
+/* p + (q - p) * t / 256 on all channels. */
+static inline uint32_t
+mix_px (uint32_t p, uint32_t q, uint32_t t)
+{
+  uint32_t rb = ((p & 0x00ff00ffu) * (256 - t) + (q & 0x00ff00ffu) * t) >> 8;
+  uint32_t ag = ((p >> 8) & 0x00ff00ffu) * (256 - t) +
+                ((q >> 8) & 0x00ff00ffu) * t;
+  return (rb & 0x00ff00ffu) | (ag & 0xff00ff00u);
+}
+
+static inline void
+over_px (uint32_t *d, uint32_t s, uint32_t op)
+{
+  if (op < 255)
+    s = scale_px (s, op);
+  uint32_t a = s >> 24;
+  if (a == 255)
+    *d = s;
+  else if (a)
+    *d = s + scale_px (*d, 255 - a);      /* premultiplied: cannot overflow */
+}
+
+/* First / one-past-last screen pixel whose centre falls inside the layer. */
+static void
+cover_range (double start, double size, int limit, int *a, int *b)
+{
+  double lo = ceil (start - 0.5), hi = ceil (start + size - 0.5);
+  *a = lo <= 0 ? 0 : lo >= limit ? limit : (int) lo;
+  *b = hi <= 0 ? 0 : hi >= limit ? limit : (int) hi;
+}
+
+PW_EXPORT int
+pw_composite_layers (const PwLayer *l, int n, uint32_t *dst,
+                     int out_w, int out_h, int dst_stride)
+{
+  if (!dst || n < 0 || (n > 0 && !l) || out_w < 1 || out_h < 1 ||
+      dst_stride < out_w)
+    return -1;
+  for (int k = 0; k < n; k++)
+    if (!l[k].px || l[k].w < 1 || l[k].h < 1 || !(l[k].zoom > 0.0) ||
+        !isfinite (l[k].x) || !isfinite (l[k].y))
+      return -1;
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for (int oy = 0; oy < out_h; oy++)
+    {
+      uint32_t *row = dst + (size_t) oy * dst_stride;
+      memset (row, 0, (size_t) out_w * sizeof *row);
+      for (int k = 0; k < n; k++)
+        {
+          const PwLayer *p = &l[k];
+          double op = p->opacity > 1.0 ? 1.0 : p->opacity;
+          if (!(op > 0.0))
+            continue;
+          const uint32_t a = (uint32_t) (op * 255.0 + 0.5);
+          int x0, x1, y0, y1;
+          cover_range (p->x, p->w * p->zoom, out_w, &x0, &x1);
+          cover_range (p->y, p->h * p->zoom, out_h, &y0, &y1);
+          if (oy < y0 || oy >= y1 || x0 >= x1)
+            continue;
+
+          if (p->zoom == 1.0 && p->x == floor (p->x) && p->y == floor (p->y))
+            {                                   /* 1:1, no resampling */
+              const uint32_t *src = p->px + (size_t) (oy - (int) p->y) * p->w;
+              const int off = (int) p->x;
+              for (int ox = x0; ox < x1; ox++)
+                over_px (&row[ox], src[ox - off], a);
+              continue;
+            }
+
+          /* bilinear, 16.16 fixed point, edges clamped */
+          const double inv = 1.0 / p->zoom;
+          double v = (oy + 0.5 - p->y) * inv - 0.5;
+          if (v < 0.0) v = 0.0; else if (v > p->h - 1) v = p->h - 1;
+          const int iy = (int) v;
+          const uint32_t ty = (uint32_t) ((v - iy) * 256.0);
+          const uint32_t *r0 = p->px + (size_t) iy * p->w;
+          const uint32_t *r1 = iy + 1 < p->h ? r0 + p->w : r0;
+          const int64_t step = (int64_t) (inv * 65536.0);
+          const int64_t last = (int64_t) (p->w - 1) << 16;
+          int64_t u = (int64_t) (((x0 + 0.5 - p->x) * inv - 0.5) * 65536.0);
+          for (int ox = x0; ox < x1; ox++, u += step)
+            {
+              int64_t c = u < 0 ? 0 : u > last ? last : u;
+              int ix = (int) (c >> 16), ix1 = ix + 1 < p->w ? ix + 1 : ix;
+              uint32_t tx = (uint32_t) ((c >> 8) & 0xff);
+              over_px (&row[ox], mix_px (mix_px (r0[ix], r0[ix1], tx),
+                                         mix_px (r1[ix], r1[ix1], tx), ty), a);
+            }
+        }
+    }
   return 0;
 }

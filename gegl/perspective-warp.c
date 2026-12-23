@@ -25,6 +25,16 @@ property_string (grid_json, "Grid JSON", "")
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
+
+/* Filter-dialog watcher (needs GTK; the build adds -DPW_HAVE_GTK). */
+#ifdef PW_HAVE_GTK
+# include <gtk/gtk.h>
+# include <glib/gstdio.h>
+# ifdef _WIN32
+#  include <windows.h>
+# endif
+#endif
 
 typedef struct
 {
@@ -45,10 +55,11 @@ typedef struct
   PwMesh *mesh;          /* NULL when v2 or empty */
   PwQuad *quads;         /* non-NULL only for v2 ("quads") JSON */
   int     n_quads;
+  gboolean v2;           /* cached document was v2 (even with 0 valid quads) */
 } MeshCache;
 
 static GMutex mesh_cache_lock;
-static MeshCache mesh_cache = { NULL, 0, 0, NULL, NULL, 0 };
+static MeshCache mesh_cache = { NULL, 0, 0, NULL, NULL, 0, FALSE };
 
 /* Everything a tile worker needs from the cached mesh, copied while the
    cache lock is still held (see mesh_view_for). */
@@ -83,88 +94,154 @@ mesh_cache_clear (void)
    "quads":[[a,b,c,d],...]}. Structural errors make the whole document
    invalid (the caller falls back to a passthrough copy); per-quad
    degeneracy (bow-tie, zero area) is dropped individually, so only quads
-   that survive pw_quad_prepare() are kept. Returns a g_malloc0()'d array
-   (g_free() by the caller) of *n_out prepared quads on success. */
+   that survive pw_quad_prepare() are kept. On success *out is a
+   g_malloc0()'d array (g_free() by the caller; NULL when no quad survived)
+   of *n_out prepared quads. Arrays grow dynamically up to the limits. */
+#define PW_MAX_VERTS 4096
+#define PW_MAX_QUADS 1024
+
 static gboolean
 parse_v2_quads (const char *json, PwQuad **out, int *n_out)
 {
   const char *vp = strstr (json, "\"verts\"");
   const char *qp = strstr (json, "\"quads\"");
+  /* optional "vac": 1 -> the source area is cleared (transparent) */
+  int vacate = 0;
+  {
+    const char *vc = strstr (json, "\"vac\"");
+    if (vc && (vc = strchr (vc, ':')))
+      {
+        vc++;
+        while (*vc == ' ') vc++;
+        vacate = (*vc == '1');
+      }
+  }
   if (!vp || !(vp = strchr (vp, '[')))
     return FALSE;
   if (!qp || !(qp = strchr (qp, '[')))
     return FALSE;
 
-  double verts[64][4];
-  int nv = 0;
-  vp++;
-  for (;;) {
-    while (*vp == ' ' || *vp == '\t' || *vp == '\n' || *vp == ',') vp++;
-    if (*vp == ']') break;
-    if (*vp == '[') vp++;
-    double v[4];
-    char *e;
-    for (int k = 0; k < 4; k++) {
-      /* Allow commas between numbers: [60,40,60,40]. */
-      while (*vp == ' ' || *vp == '\t' || *vp == '\n' || *vp == ',') vp++;
-      v[k] = strtod (vp, &e);
-      if (e == vp) return FALSE;
-      vp = e;
-    }
-    if (nv >= 64) return FALSE;
-    for (int k = 0; k < 4; k++)
-      verts[nv][k] = v[k];
-    nv++;
-    while (*vp == ' ' || *vp == '\t' || *vp == '\n') vp++;
-    if (*vp == ']') vp++;
-  }
-  if (!nv)
-    return FALSE;
-
-  int idx[32][4];
-  int nq = 0;
-  qp++;
-  for (;;) {
-    while (*qp == ' ' || *qp == '\t' || *qp == '\n' || *qp == ',') qp++;
-    if (*qp == ']') break;
-    if (*qp == '[') qp++;
-    for (int k = 0; k < 4; k++) {
-      /* Allow commas between indices: [0,1,2,3]. */
-      while (*qp == ' ' || *qp == '\t' || *qp == '\n' || *qp == ',') qp++;
-      char *e;
-      long val = strtol (qp, &e, 10);
-      if (e == qp || val < 0 || val >= nv)
-        return FALSE;
-      idx[nq][k] = (int) val;
-      qp = e;
-    }
-    if (nq >= 32) return FALSE;
-    nq++;
-    while (*qp == ' ' || *qp == '\t' || *qp == '\n') qp++;
-    if (*qp == ']') qp++;
-  }
-  if (!nq)
-    return FALSE;
-
-  PwQuad *quads = g_malloc0 ((gsize) nq * sizeof (PwQuad));
+  int vcap = 16, nv = 0, qcap = 8, nq = 0;
+  double (*verts)[4] = malloc ((size_t) vcap * sizeof *verts);
+  int (*idx)[4] = malloc ((size_t) qcap * sizeof *idx);
+  PwQuad *quads = NULL;
+  gboolean ok = FALSE;
   int kept = 0;
-  for (int i = 0; i < nq; i++) {
-    for (int k = 0; k < 4; k++) {
-      quads[i].s[k][0] = verts[idx[i][k]][0];
-      quads[i].s[k][1] = verts[idx[i][k]][1];
-      quads[i].d[k][0] = verts[idx[i][k]][2];
-      quads[i].d[k][1] = verts[idx[i][k]][3];
+  char *e;
+
+  if (!verts || !idx)
+    goto done;
+
+  vp++;
+  for (;;)
+    {
+      while (*vp == ' ' || *vp == '\t' || *vp == '\n' || *vp == '\r' || *vp == ',')
+        vp++;
+      if (*vp == ']')
+        break;
+      if (*vp != '[')
+        goto done;
+      vp++;
+      double v[4];
+      for (int k = 0; k < 4; k++)
+        {
+          while (*vp == ' ' || *vp == '\t' || *vp == '\n' || *vp == '\r' || *vp == ',')
+            vp++;
+          v[k] = g_ascii_strtod (vp, &e);
+          if (e == vp || !isfinite (v[k]))
+            goto done;
+          vp = e;
+        }
+      while (*vp == ' ' || *vp == '\t' || *vp == '\n' || *vp == '\r')
+        vp++;
+      if (*vp != ']')
+        goto done;
+      vp++;
+      if (nv >= PW_MAX_VERTS)
+        goto done;
+      if (nv == vcap)
+        {
+          vcap *= 2;
+          double (*nvp)[4] = realloc (verts, (size_t) vcap * sizeof *verts);
+          if (!nvp)
+            goto done;
+          verts = nvp;
+        }
+      memcpy (verts[nv++], v, sizeof v);
     }
-    int prc = pw_quad_prepare (&quads[i]);
-    if (prc == 0 && quads[i].ok) {
-      if (kept != i)
-        quads[kept] = quads[i];
-      kept++;
+  if (!nv)
+    goto done;
+
+  qp++;
+  for (;;)
+    {
+      while (*qp == ' ' || *qp == '\t' || *qp == '\n' || *qp == '\r' || *qp == ',')
+        qp++;
+      if (*qp == ']')
+        break;
+      if (*qp != '[')
+        goto done;
+      qp++;
+      int id[4];
+      for (int k = 0; k < 4; k++)
+        {
+          while (*qp == ' ' || *qp == '\t' || *qp == '\n' || *qp == '\r' || *qp == ',')
+            qp++;
+          long val = strtol (qp, &e, 10);
+          if (e == qp || val < 0 || val >= nv)
+            goto done;
+          id[k] = (int) val;
+          qp = e;
+        }
+      while (*qp == ' ' || *qp == '\t' || *qp == '\n' || *qp == '\r')
+        qp++;
+      if (*qp != ']')
+        goto done;
+      qp++;
+      if (nq >= PW_MAX_QUADS)
+        goto done;
+      if (nq == qcap)
+        {
+          qcap *= 2;
+          int (*nip)[4] = realloc (idx, (size_t) qcap * sizeof *idx);
+          if (!nip)
+            goto done;
+          idx = nip;
+        }
+      memcpy (idx[nq++], id, sizeof id);
     }
-  }
+  if (!nq)
+    goto done;
+
+  quads = g_malloc0 ((gsize) nq * sizeof (PwQuad));
+  for (int i = 0; i < nq; i++)
+    {
+      PwQuad tmp;
+      memset (&tmp, 0, sizeof tmp);
+      for (int k = 0; k < 4; k++)
+        {
+          tmp.s[k][0] = verts[idx[i][k]][0];
+          tmp.s[k][1] = verts[idx[i][k]][1];
+          tmp.d[k][0] = verts[idx[i][k]][2];
+          tmp.d[k][1] = verts[idx[i][k]][3];
+        }
+      tmp.vacate = vacate;
+      if (pw_quad_prepare (&tmp) == 0 && tmp.ok)
+        quads[kept++] = tmp;
+    }
+  if (kept == 0)
+    {
+      g_free (quads);
+      quads = NULL;
+    }
   *out = quads;
   *n_out = kept;
-  return TRUE;
+  ok = TRUE;
+
+done:
+  free (verts);
+  free (idx);
+  return ok;
 }
 
 static WarpGrid
@@ -203,8 +280,8 @@ parse_grid (const char *json, int img_w, int img_h)
       if (*t == '[') t++;               /* element arrays: [col,row,x,y] */
       col = (int) strtol (t, &e2, 10); if (*e2 != ',') goto fail; t = e2 + 1;
       row = (int) strtol (t, &e2, 10); if (*e2 != ',') goto fail; t = e2 + 1;
-      x = strtod (t, &e2);             if (*e2 != ',') goto fail; t = e2 + 1;
-      y = strtod (t, &e2);             t = e2;
+      x = g_ascii_strtod (t, &e2);             if (*e2 != ',') goto fail; t = e2 + 1;
+      y = g_ascii_strtod (t, &e2);             t = e2;
       if (col < 0 || col > cols || row < 0 || row > rows) goto fail;
       if (g.n_targets == cap)
         {
@@ -238,7 +315,7 @@ static gboolean
 mesh_view_for (const char *json, int w, int h, MeshView *out)
 {
   g_mutex_lock (&mesh_cache_lock);
-  if ((!mesh_cache.mesh && !mesh_cache.quads) ||
+  if ((!mesh_cache.mesh && !mesh_cache.v2) ||
       !mesh_cache.json || strcmp (mesh_cache.json, json) != 0 ||
       mesh_cache.w != w || mesh_cache.h != h)
     {
@@ -252,12 +329,16 @@ mesh_view_for (const char *json, int w, int h, MeshView *out)
               g_mutex_unlock (&mesh_cache_lock);
               return FALSE;
             }
+          if (g_getenv ("PERSPECTIVE_WARP_DEBUG"))
+            g_printerr ("[pw-op] new v2 document: %d usable quad(s), %dx%d\n",
+                        nq, w, h);
           mesh_cache_clear ();
           mesh_cache.json = g_strdup (json);
           mesh_cache.w = w;
           mesh_cache.h = h;
           mesh_cache.quads = qs;
           mesh_cache.n_quads = nq;
+          mesh_cache.v2 = TRUE;
         }
       else
         {
@@ -285,9 +366,10 @@ mesh_view_for (const char *json, int w, int h, MeshView *out)
         }
     }
   /* Copy everything the caller needs while still holding the lock. */
-  if (mesh_cache.quads) {
+  if (mesh_cache.v2) {
     out->v2 = TRUE;
     out->n_quads = mesh_cache.n_quads;
+    out->quads = NULL;
     if (out->n_quads) {
       out->quads = g_malloc ((gsize) out->n_quads * sizeof (PwQuad));
       memcpy (out->quads, mesh_cache.quads,
@@ -303,6 +385,47 @@ mesh_view_for (const char *json, int w, int h, MeshView *out)
     out->rows = pw_mesh_rows (m);
   }
   g_mutex_unlock (&mesh_cache_lock);
+  return TRUE;
+}
+
+/* Part of tile (extent coordinates) that any quad can change: its destination
+   bbox and, when it vacates, its source bbox, each grown by 2 px (the
+   antialiasing bands are 1 px at most). Returns FALSE when nothing changes. */
+static gboolean
+quads_affected_rect (const PwQuad *q, int n, const GeglRectangle *tile,
+                     int ex, int ey, GeglRectangle *out)
+{
+  const double tx0 = tile->x - ex, ty0 = tile->y - ey;
+  const double tx1 = tx0 + tile->width, ty1 = ty0 + tile->height;
+  double ax0 = tx1, ay0 = ty1, ax1 = tx0, ay1 = ty0;
+
+  for (int i = 0; i < n; i++)
+    {
+      if (!q[i].ok)
+        continue;
+      for (int side = 0; side < (q[i].vacate ? 2 : 1); side++)
+        {
+          const double (*p)[2] = side ? q[i].s : q[i].d;
+          double x0 = p[0][0], x1 = p[0][0], y0 = p[0][1], y1 = p[0][1];
+          for (int k = 1; k < 4; k++)
+            {
+              x0 = MIN (x0, p[k][0]); x1 = MAX (x1, p[k][0]);
+              y0 = MIN (y0, p[k][1]); y1 = MAX (y1, p[k][1]);
+            }
+          x0 = MAX (x0 - 2.0, tx0); y0 = MAX (y0 - 2.0, ty0);
+          x1 = MIN (x1 + 2.0, tx1); y1 = MIN (y1 + 2.0, ty1);
+          if (x0 >= x1 || y0 >= y1)
+            continue;
+          ax0 = MIN (ax0, x0); ay0 = MIN (ay0, y0);
+          ax1 = MAX (ax1, x1); ay1 = MAX (ay1, y1);
+        }
+    }
+  if (ax0 >= ax1 || ay0 >= ay1)
+    return FALSE;
+  out->x = ex + (int) floor (ax0);
+  out->y = ey + (int) floor (ay0);
+  out->width = ex + (int) ceil (ax1) - out->x;
+  out->height = ey + (int) ceil (ay1) - out->y;
   return TRUE;
 }
 
@@ -350,8 +473,10 @@ process (GeglOperation *operation,
   /* v2 "quads" documents carry no mesh targets: skip the grid gate and let
      mesh_view_for() parse the quads instead. */
   const gboolean is_v2 = o->grid_json && strstr (o->grid_json, "\"quads\"");
-  WarpGrid g = parse_grid (o->grid_json ? o->grid_json : "",
-                           in_extent.width, in_extent.height);
+  WarpGrid g = {0};
+  if (!is_v2)
+    g = parse_grid (o->grid_json ? o->grid_json : "",
+                    in_extent.width, in_extent.height);
   if (!is_v2 && (!g.t_col || g.cols < 1 || g.rows < 1))
     {
       gegl_buffer_copy (input, result, GEGL_ABYSS_NONE, output, result);
@@ -370,6 +495,99 @@ process (GeglOperation *operation,
       return TRUE;
     }
   warp_grid_free (&g);
+
+  /* A v2 document whose quads are all degenerate renders as the plain image
+     (never as an error: the user may be mid-drag). */
+  if (mv.v2 && mv.n_quads == 0)
+    {
+      gegl_buffer_copy (input, result, GEGL_ABYSS_NONE, output, result);
+      g_free (mv.verts);
+      g_free (mv.quads);
+      return TRUE;
+    }
+
+  if (mv.v2)
+    {
+      /* v2: read the tile itself and the (usually much smaller, possibly far
+         away) area its quads sample from as TWO rectangles.  One union
+         rectangle grows to millions of pixels per tile once the warp moves
+         things far, which made large images crawl. */
+      const int ex = in_extent.x, ey = in_extent.y;
+      GeglRectangle tile = *result;
+      {
+        gint x0 = MAX (tile.x, in_extent.x), y0 = MAX (tile.y, in_extent.y);
+        gint x1 = MIN (tile.x + tile.width, in_extent.x + in_extent.width);
+        gint y1 = MIN (tile.y + tile.height, in_extent.y + in_extent.height);
+        tile.x = x0; tile.y = y0;
+        tile.width = MAX (0, x1 - x0); tile.height = MAX (0, y1 - y0);
+      }
+      if (tile.width < 1 || tile.height < 1)
+        {
+          g_free (mv.quads);
+          return TRUE;
+        }
+      /* Pixels no quad touches are passed through by GEGL itself (shared
+         tiles, no float round trip); only the affected part is computed. */
+      {
+        GeglRectangle hit;
+        if (!quads_affected_rect (mv.quads, mv.n_quads, &tile, ex, ey, &hit))
+          {
+            gegl_buffer_copy (input, &tile, GEGL_ABYSS_NONE, output, &tile);
+            g_free (mv.quads);
+            return TRUE;
+          }
+        if (!gegl_rectangle_equal (&hit, &tile))
+          {
+            gegl_buffer_copy (input, &tile, GEGL_ABYSS_NONE, output, &tile);
+            tile = hit;
+          }
+      }
+      int sx0, sy0, sx1, sy1;
+      GeglRectangle sr = { 0, 0, 0, 0 };
+      if (pw_quads_required_samples (mv.quads, mv.n_quads,
+                                     in_extent.width, in_extent.height,
+                                     tile.x - ex, tile.y - ey,
+                                     tile.width, tile.height,
+                                     &sx0, &sy0, &sx1, &sy1) == 0 &&
+          sx1 > sx0 && sy1 > sy0)
+        {
+          sr.x = ex + sx0; sr.y = ey + sy0;
+          sr.width = sx1 - sx0; sr.height = sy1 - sy0;
+        }
+      gfloat *base = g_new (gfloat, (gsize) tile.width * tile.height * 4);
+      gegl_buffer_get (input, &tile, 1.0, fmt, base,
+                       tile.width * 4 * sizeof (gfloat), GEGL_ABYSS_NONE);
+      gfloat *samp;
+      if (sr.width > 0)
+        {
+          samp = g_new (gfloat, (gsize) sr.width * sr.height * 4);
+          gegl_buffer_get (input, &sr, 1.0, fmt, samp,
+                           sr.width * 4 * sizeof (gfloat), GEGL_ABYSS_NONE);
+        }
+      else
+        {
+          sr.x = ex; sr.y = ey; sr.width = 1; sr.height = 1;
+          samp = g_new0 (gfloat, 4);      /* no quad paints in this tile */
+        }
+      gfloat *obuf = g_new (gfloat, (gsize) tile.width * tile.height * 4);
+      int rc = 0;
+      for (int oy = 0; oy < tile.height && !rc; oy++)
+        rc = pw_quads_warp_row2 (mv.quads, mv.n_quads,
+                                 in_extent.width, in_extent.height,
+                                 samp, in_extent.width, in_extent.height, 4,
+                                 sr.x - ex, sr.y - ey, sr.width, sr.height,
+                                 base, tile.x - ex, tile.y - ey,
+                                 tile.width, tile.height,
+                                 oy, tile.width, tile.x - ex, tile.y - ey,
+                                 &obuf[(size_t) oy * tile.width * 4]);
+      g_free (samp);
+      g_free (base);
+      if (!rc)
+        gegl_buffer_set (output, &tile, 0, fmt, obuf, GEGL_AUTO_ROWSTRIDE);
+      g_free (obuf);
+      g_free (mv.quads);
+      return rc == 0;
+    }
 
   const PwVec2 *verts = mv.verts;
   int n_col = mv.cols, n_row = mv.rows;
@@ -481,6 +699,306 @@ process (GeglOperation *operation,
   g_free (mv.quads);
   return TRUE;
 }
+
+#ifdef PW_HAVE_GTK
+/* ==================================================================
+ * Filter-dialog watcher (GIMP main process only; on by default, disable
+ * with PSW_WATCH=0, PSW_WATCH=2 = dry run, PSW_DEBUG=1 = timestamped log).
+ *
+ * Event driven: no timer, no polling. An emission hook on GtkWidget::map
+ * fires only when some widget is mapped; the cheap checks (top-level
+ * dialog, title) run only for those rare events. On a hit the GEGL options
+ * dialog is made fully transparent at once (no flash) and a trigger file is
+ * written; the persistent Python plug-in (file monitor) re-opens the real
+ * Perspective Warp window and writes an ack file when its first frame is drawn,
+ * after which the hidden dialog is cancelled.
+ *
+ * gegl-op.h generates gegl_module_register() itself, so the watcher starts
+ * from a constructor that runs when GEGL dlopen()s this module.
+ * ================================================================== */
+static gulong   psw_watch_hook    = 0;
+static guint    psw_watch_sig     = 0;
+static gint64   psw_watch_last    = 0;
+static gboolean psw_watch_pending = FALSE;
+
+static gboolean
+psw_debug_on (void)
+{
+  const char *e = getenv ("PSW_DEBUG");
+  return e && *e && g_strcmp0 (e, "0") != 0;
+}
+
+/* wall-clock ms (mod 1e6), comparable with the Python plug-in's [t=] stamps */
+static long
+psw_ts (void)
+{
+  return (long) ((g_get_real_time () / 1000) % 1000000);
+}
+
+static gboolean
+psw_watch_is_target (GtkWidget *w)
+{
+  const gchar *t;
+  GtkWidget *tb;
+
+  if (!GTK_IS_DIALOG (w) || !gtk_widget_is_toplevel (w))
+    return FALSE;
+
+  t  = gtk_window_get_title (GTK_WINDOW (w));
+  tb = gtk_window_get_titlebar (GTK_WINDOW (w));
+  if ((!t || !*t) && tb && GTK_IS_HEADER_BAR (tb))
+    t = gtk_header_bar_get_title (GTK_HEADER_BAR (tb));
+
+  return t && strstr (t, "Perspective Warp") != NULL;
+}
+
+/* Hard timeout so a missing watcher can never leave a hidden dialog around. */
+#define PSW_WATCH_ACK_TIMEOUT_US (4 * G_USEC_PER_SEC)
+
+/* Once the Python side has taken the trigger it writes a "claim" file; the
+ * wait is then extended (building the editor for a huge layer can take far
+ * longer than the short unclaimed timeout). */
+#define PSW_WATCH_CLAIM_TIMEOUT_US (120 * G_USEC_PER_SEC)
+
+typedef struct
+{
+  GtkWidget *w;
+  gint64     deadline;
+  gboolean   claimed;
+} PswWatchWait;
+
+static gchar *
+psw_watch_path (const char *name)
+{
+  return g_build_filename (g_get_tmp_dir (), name, NULL);
+}
+
+static gboolean
+psw_watch_close_poll (gpointer data)
+{
+  PswWatchWait *wt = data;
+  gchar *ack = psw_watch_path ("perspective-warp-ack");
+  gboolean acked = g_file_test (ack, G_FILE_TEST_EXISTS);
+
+  if (!wt->claimed)
+    {
+      gchar *claim = psw_watch_path ("perspective-warp-claim");
+
+      if (g_file_test (claim, G_FILE_TEST_EXISTS))
+        {
+          wt->claimed  = TRUE;
+          wt->deadline = g_get_monotonic_time () + PSW_WATCH_CLAIM_TIMEOUT_US;
+          g_unlink (claim);
+          if (psw_debug_on ())
+            fprintf (stderr, "[t=%ld] [psw-watch] editor claimed trigger\n",
+                     psw_ts ());
+        }
+      g_free (claim);
+    }
+
+  /* Windows: unlink fails while the writer still has the file open; keep
+     polling until it can be removed (or the timeout hits). */
+  if (acked && g_unlink (ack) != 0 &&
+      g_get_monotonic_time () < wt->deadline)
+    {
+      g_free (ack);
+      return G_SOURCE_CONTINUE;
+    }
+
+  if (acked || g_get_monotonic_time () >= wt->deadline)
+    {
+      g_free (ack);
+
+      if (GTK_IS_DIALOG (wt->w))
+        gtk_dialog_response (GTK_DIALOG (wt->w), GTK_RESPONSE_CANCEL);
+      if (psw_debug_on ())
+        fprintf (stderr, "[t=%ld] [psw-watch] closed dialog (%s)\n", psw_ts (),
+                 acked ? "acked" : "timeout");
+
+      g_object_unref (wt->w);
+      g_free (wt);
+      psw_watch_pending = FALSE;
+      return G_SOURCE_REMOVE;
+    }
+
+  g_free (ack);
+  return G_SOURCE_CONTINUE;
+}
+
+static gboolean
+psw_watch_close_idle (gpointer data)
+{
+  GtkWidget *w = GTK_WIDGET (data);
+
+  if (g_strcmp0 (getenv ("PSW_WATCH"), "2") == 0)
+    {
+      gtk_widget_set_opacity (w, 1.0);
+      if (psw_debug_on ())
+        fprintf (stderr, "[psw-watch] dry run: would close dialog\n");
+      g_object_unref (w);
+      psw_watch_pending = FALSE;
+    }
+  else
+    {
+      PswWatchWait *wt = g_new0 (PswWatchWait, 1);
+      gchar *trig = psw_watch_path ("perspective-warp-trigger");
+      gchar *ack  = psw_watch_path ("perspective-warp-ack");
+
+      gchar *claim = psw_watch_path ("perspective-warp-claim");
+
+      g_unlink (ack);                       /* drop any stale ack/claim first */
+      g_unlink (claim);
+      {
+        /* "1\n<title of the image window the dialog belongs to>": the title
+           contains "<image name>-<image id>.<n>", which the Python side uses
+           to open the editor for the image whose fx entry was clicked. */
+        GtkWindow *par = gtk_window_get_transient_for (GTK_WINDOW (w));
+        const gchar *pt = par ? gtk_window_get_title (par) : NULL;
+        gchar *buf = g_strdup_printf ("1\n%s", pt ? pt : "");
+
+        g_file_set_contents (trig, buf, -1, NULL);
+        g_free (buf);
+      }
+      g_free (trig);
+      g_free (ack);
+      g_free (claim);
+
+      wt->w = w;                            /* keeps our ref */
+      wt->deadline = g_get_monotonic_time () + PSW_WATCH_ACK_TIMEOUT_US;
+      g_timeout_add (5, psw_watch_close_poll, wt);
+    }
+
+  return G_SOURCE_REMOVE;
+}
+
+static gboolean
+psw_watch_map_hook (GSignalInvocationHint *ihint, guint n_params,
+                   const GValue *params, gpointer data)
+{
+  GtkWidget *w;
+  gint64 now;
+
+  (void) ihint; (void) data;
+
+  if (n_params < 1 || !G_VALUE_HOLDS_OBJECT (&params[0]))
+    return TRUE;
+
+  w = g_value_get_object (&params[0]);
+  if (w && psw_debug_on () && GTK_IS_DIALOG (w) && gtk_widget_is_toplevel (w))
+    {
+      const gchar *dt = gtk_window_get_title (GTK_WINDOW (w));
+      GtkWidget *dtb = gtk_window_get_titlebar (GTK_WINDOW (w));
+      if ((!dt || !*dt) && dtb && GTK_IS_HEADER_BAR (dtb))
+        dt = gtk_header_bar_get_title (GTK_HEADER_BAR (dtb));
+      fprintf (stderr, "[t=%ld] [psw-watch] dialog seen: title=\"%s\"\n",
+               psw_ts (), dt ? dt : "(null)");
+    }
+  if (!w || !psw_watch_is_target (w))
+    return TRUE;
+
+  if (psw_watch_pending)
+    return TRUE;
+
+  now = g_get_monotonic_time ();
+  if (now - psw_watch_last < G_USEC_PER_SEC / 2)
+    return TRUE;
+  psw_watch_last = now;
+
+  if (psw_debug_on ())
+    fprintf (stderr, "[t=%ld] [psw-watch] dialog mapped\n", psw_ts ());
+
+  psw_watch_pending = TRUE;
+  gtk_widget_set_opacity (w, 0.0);
+  g_idle_add_full (G_PRIORITY_HIGH, psw_watch_close_idle, g_object_ref (w), NULL);
+  return TRUE;
+}
+
+/* Runs from the main loop (retried until it works): the module is loaded
+ * by gegl_init() long before GTK is up, so GtkWidget::map cannot be looked
+ * up from the constructor itself. */
+static gboolean
+psw_watch_install (gpointer data)
+{
+  static gint tries = 0;
+
+  (void) data;
+
+  if (psw_watch_hook)
+    return G_SOURCE_REMOVE;
+
+  psw_watch_sig = g_signal_lookup ("map", GTK_TYPE_WIDGET);
+  if (!psw_watch_sig)
+    {
+      if (++tries < 100)                    /* ~20 s, then give up */
+        return G_SOURCE_CONTINUE;
+      if (psw_debug_on ())
+        fprintf (stderr, "[psw-watch] gave up: GtkWidget::map not found\n");
+      return G_SOURCE_REMOVE;
+    }
+
+  psw_watch_hook = g_signal_add_emission_hook (psw_watch_sig, 0,
+                                              psw_watch_map_hook, NULL, NULL);
+  if (psw_debug_on ())
+    fprintf (stderr, "[psw-watch] started, event-driven (after %d retries)\n",
+             tries);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+psw_watch_start (void)
+{
+  const char *prg = g_get_prgname ();
+  const char *env = getenv ("PSW_WATCH");
+
+  if (psw_debug_on ())
+    fprintf (stderr, "[psw-watch] init called (prgname=%s, active=%s)\n",
+             prg ? prg : "(null)", getenv ("PSW_WATCH_ACTIVE") ? "yes" : "no");
+
+  if (psw_watch_hook)
+    return;
+
+  if (env && g_strcmp0 (env, "0") == 0)
+    return;
+
+  /* GEGL can load this module more than once; only the first copy owns the
+     hook (build with -Wl,-z,nodelete so it is never unmapped). The guard
+     variable is specific to Perspective Warp so it never clashes with the Mesh
+     Warp / Puppet Warp watchers living in the same GIMP process. */
+  if (getenv ("PSW_WATCH_ACTIVE"))
+    return;
+
+  /* only inside GIMP itself, never in a plug-in process */
+  if (!prg || g_ascii_strncasecmp (prg, "gimp", 4) != 0)
+    {
+      if (psw_debug_on ())
+        fprintf (stderr, "[psw-watch] not started: prgname=%s\n",
+                 prg ? prg : "(null)");
+      return;
+    }
+
+#ifdef _WIN32
+  /* No -Wl,-z,nodelete on Windows: pin this DLL so GEGL can never unload
+     the code the hook points into. */
+  {
+    HMODULE self_mod = NULL;
+    GetModuleHandleExA (GET_MODULE_HANDLE_EX_FLAG_PIN |
+                        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                        (LPCSTR) &psw_watch_start, &self_mod);
+  }
+#endif
+
+  g_setenv ("PSW_WATCH_ACTIVE", "1", TRUE);
+  g_timeout_add (200, psw_watch_install, NULL);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((constructor)) static void
+psw_watch_ctor (void)
+{
+  psw_watch_start ();
+}
+#endif
+#endif /* PW_HAVE_GTK */
 
 static void
 prepare (GeglOperation *operation)

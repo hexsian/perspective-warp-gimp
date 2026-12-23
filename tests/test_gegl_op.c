@@ -6,6 +6,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <math.h>
+#include <locale.h>
+#include <stdlib.h>
 
 /* Provided by perspective-warp.c compiled into the test executable. */
 void gegl_op_perspective_warp_register_type (GTypeModule *module);
@@ -615,6 +617,90 @@ static void test_v2_bad_quads (void)
   test_v2 (V2_BOWTIE, shifted, 1e-6);
 }
 
+/* ---- Locale regression ------------------------------------------------
+   GIMP calls setlocale() from the user's environment (e.g. LC_NUMERIC=vi_VN
+   uses ',' as the decimal mark). A parser built on strtod() then reads
+   "52.5" as 52 and rejects the document, so the op silently copies the
+   image. The op must parse JSON numbers independent of the locale.
+   The first render under the comma locale must be a cache MISS, so the JSON
+   below is unique to this test. */
+static void render_v2_raw (const char *json, gfloat *odata)
+{
+  GeglRectangle r = { 0, 0, W, H };
+  GeglBuffer *in = gegl_buffer_new (&r, FMT);
+  gfloat *idata = g_new0 (gfloat, W * H * 4);
+  fill_input (idata);
+  fill_buffer (in, idata);
+  g_free (idata);
+  GeglOperation *op = g_object_new (gegl_op_perspective_warp_get_type (),
+                                    "grid-json", json, NULL);
+  GeglBuffer *out = gegl_buffer_new (&r, FMT);
+  GeglOperationFilterClass *fc =
+    GEGL_OPERATION_FILTER_GET_CLASS (GEGL_OPERATION (op));
+  if (fc && fc->process)
+    CHECK (fc->process (GEGL_OPERATION (op), in, out, &r, 0), "locale render");
+  gegl_buffer_get (out, &r, 1.0, FMT, odata, GEGL_AUTO_ROWSTRIDE,
+                   GEGL_ABYSS_NONE);
+  g_object_unref (op);
+  g_object_unref (in);
+  g_object_unref (out);
+}
+
+static void test_v2_locale (void)
+{
+  /* Fractional coordinates; a leading space keeps the two documents distinct
+     so the C-locale render is not served from the mesh cache. */
+  const char *json_comma =
+    "{\"v\":2,\"verts\":[[60,40,52.5,36.5],[120,40,112.5,36.5],"
+    "[120,100,112.5,96.5],[60,100,52.5,96.5]],\"quads\":[[0,1,2,3]]}";
+  const char *json_c =
+    " {\"v\":2,\"verts\":[[60,40,52.5,36.5],[120,40,112.5,36.5],"
+    "[120,100,112.5,96.5],[60,100,52.5,96.5]],\"quads\":[[0,1,2,3]]}";
+
+  static const char *const cands[] = {
+    "vi_VN.UTF-8", "vi_VN", "de_DE.UTF-8", "de_DE", "fr_FR.UTF-8",
+    "fr_FR", "ru_RU.UTF-8", "vi-VN", "de-DE", "fr-FR", NULL };
+  char *old = g_strdup (setlocale (LC_NUMERIC, NULL));
+  gboolean have = FALSE;
+  for (int i = 0; cands[i] && !have; i++)
+    if (setlocale (LC_NUMERIC, cands[i]))
+      {
+        char *e;
+        /* Only a locale that really uses ',' can reproduce the bug. */
+        (void) strtod ("1.5", &e);
+        have = (*e == '.');
+      }
+  if (!have)
+    {
+      setlocale (LC_NUMERIC, old);
+      g_free (old);
+      printf ("v2 locale: SKIP (no comma-decimal locale installed)\n");
+      return;
+    }
+
+  gfloat *a = g_new0 (gfloat, W * H * 4);
+  gfloat *b = g_new0 (gfloat, W * H * 4);
+  gfloat *in = g_new0 (gfloat, W * H * 4);
+  fill_input (in);
+  render_v2_raw (json_comma, a);        /* comma decimal locale, cache miss */
+  setlocale (LC_NUMERIC, "C");
+  render_v2_raw (json_c, b);            /* reference under the C locale */
+  setlocale (LC_NUMERIC, old);
+  g_free (old);
+
+  double maxd = 0, moved = 0;
+  for (int i = 0; i < W * H * 4; i++)
+    {
+      maxd = MAX (maxd, fabs ((double) a[i] - b[i]));
+      moved = MAX (moved, fabs ((double) a[i] - in[i]));
+    }
+  printf ("v2 locale: comma-vs-C max diff %.3g, moved %.3g\n", maxd, moved);
+  CHECK (moved > 1.0, "op warped the image under a comma locale "
+                      "(passthrough means the JSON parse failed)");
+  CHECK (maxd < 1e-6, "same result under comma and C locale (%.3g)", maxd);
+  g_free (a); g_free (b); g_free (in);
+}
+
 int main (void)
 {
   gegl_init (NULL, NULL);
@@ -628,6 +714,7 @@ int main (void)
   fprintf (stderr, "@v2t\n"); test_v2_tiled_graph ();
   fprintf (stderr, "@v2b\n"); test_v2_bowtie ();
   test_v2_bad_quads ();
+  fprintf (stderr, "@locale\n"); test_v2_locale ();
   if (g_fail) return 1;
   puts ("all GEGL render checks passed");
   return 0;

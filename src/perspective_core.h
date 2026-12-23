@@ -18,14 +18,20 @@
 
 /* Library ABI number: checked by the Python dialog via ctypes so that a
    mismatched .py/.so pair fails with a clear message instead of crashing.
+   8: PwQuad.vacate (transparent source area, seamless quad borders).
    2: pw_warp_row takes full extent dimensions (full_w/full_h).
    3: pw_warp_row reads a source sub-region (src_x0/src_y0/src_stride);
       new pw_required_source() tells callers which region they need.
-   4: piecewise quad warp: PwQuad/pw_quad_prepare(), pw_quads_warp_row(),
-      pw_quads_required_source(), pw_quads_render_preview().
-   5: row functions take the packed source height (buf_h) for clamping.
-      Sub-buffers may be narrower than src_w, so bilinear taps clamp to
-      the packed bounds [src_x0, src_x0+src_stride) x [src_y0, +buf_h). */
+   6: adds pw_downscale_float() (box-filter downscale for the preview).
+   5: same API as 4 but the quad functions were fixed (tight required
+      source, correct preview scaling/rows, n==0 = identity): an ABI-4
+      core must not be used with this Python file.
+   4: piecewise quad warp (the "quad" model): PwQuad/pw_quad_prepare(),
+      pw_quads_warp_row(), pw_quads_required_source(),
+      pw_quads_render_preview(). Row functions also take the packed
+      source height (buf_h) for clamping: sub-buffers may be narrower
+      than src_w, so bilinear taps clamp to the packed bounds
+      [src_x0, src_x0+src_stride) x [src_y0, +buf_h). */
 PW_EXPORT int pw_core_abi (void);
 
 typedef struct { double x, y; } PwVec2;
@@ -144,7 +150,7 @@ PW_EXPORT int pw_mesh_src_at (const PwVec2 *verts, int cols, int rows,
    `src_stride` floats and whose top-left pixel sits at full-image
    coordinates (src_x0, src_y0); bilinear taps clamp to the packed bounds
    [src_x0, src_x0+src_stride) x [src_y0, src_y0+buf_h) where buf_h is the
-   packed source height (ABI 5). Returns 0 or -1 on bad arguments.
+   packed source height (ABI 4). Returns 0 or -1 on bad arguments.
 
    Sub-region selection: see pw_required_source below. */
 PW_EXPORT int pw_warp_row (const PwVec2 *verts, int cols, int rows,
@@ -202,6 +208,12 @@ typedef struct {
   double d[4][2];           /* destination corners (same vertex order)    */
   double Hinv[9];           /* dst -> src homography (row-major 3x3)      */
   int ok;                   /* 1 after a successful pw_quad_prepare()     */
+  int vacate;               /* ABI 8: 1 = the SOURCE quad area is cleared to
+                               transparent before the quads are painted, and
+                               edges overlap by half a pixel so adjacent
+                               quads leave no seam. 0 = classic behaviour
+                               (pixels outside the destination quads keep the
+                               original image). Not touched by prepare(). */
 } PwQuad;
 
 /* Compute the source->destination homography from s/d and store its inverse
@@ -227,6 +239,29 @@ PW_EXPORT int pw_quad_prepare (PwQuad *q);
  * src_x0+src_stride) x [src_y0, src_y0+buf_h). Returns 0 on success, -1 on
  * bad args.
  */
+/* ABI 8: like pw_quads_warp_row, but the untouched ("identity") pixels come
+   from their own packed buffer `base` (origin base_x0/base_y0, base_stride x
+   base_h) instead of from `src`: the tile itself and the area it samples
+   from can then be read as two small rectangles instead of one huge union.
+   pw_quads_required_samples() is pw_quads_required_source() WITHOUT the ROI
+   itself; it returns an empty rectangle (x1 == x0) when no quad paints
+   anything in the ROI (then pass any 1-pixel buffer as src). */
+PW_EXPORT int pw_quads_warp_row2 (const PwQuad *q, int n,
+                                  double full_w, double full_h,
+                                  const float *src, int src_w, int src_h,
+                                  int channels,
+                                  int src_x0, int src_y0, int src_stride,
+                                  int buf_h,
+                                  const float *base, int base_x0, int base_y0,
+                                  int base_stride, int base_h,
+                                  int oy, int out_w, int x_off, int y_off,
+                                  float *dst_row);
+PW_EXPORT int pw_quads_required_samples (const PwQuad *q, int n,
+                                         int src_w, int src_h,
+                                         int roi_x, int roi_y,
+                                         int roi_w, int roi_h,
+                                         int *x0, int *y0, int *x1, int *y1);
+
 PW_EXPORT int pw_quads_warp_row (const PwQuad *q, int n,
                                  double full_w, double full_h,
                                  const float *src, int src_w, int src_h,
@@ -248,10 +283,12 @@ PW_EXPORT int pw_quads_required_source (const PwQuad *q, int n,
                                         int roi_h,
                                         int *x0, int *y0, int *x1, int *y1);
 
-/* Same mapping as pw_render_preview for quads: ARGB32 premultiplied
-   0xAARRGGBB output at out_w x out_h, dst rows dst_stride uint32s apart,
-   missing alpha channel treated as opaque. Returns 0 on success, -1 on bad
-   arguments. */
+/* Quad preview: ARGB32 premultiplied 0xAARRGGBB at out_w x out_h, dst rows
+   dst_stride uint32s apart. The quads are in FULL-image coordinates
+   (full_w x full_h); src is the layer downscaled to src_w x src_h and the
+   output must have the same size (out_w == src_w, out_h == src_h): the quads
+   are scaled into preview space internally. n == 0 renders the plain image.
+   Returns 0 on success, -1 on bad arguments. */
 PW_EXPORT int pw_quads_render_preview (const PwQuad *q, int n,
                                        double full_w, double full_h,
                                        const float *src, int src_w,
@@ -259,4 +296,66 @@ PW_EXPORT int pw_quads_render_preview (const PwQuad *q, int n,
                                        int out_w, int out_h,
                                        uint32_t *dst, int dst_stride);
 
-#endif /* PERSPECTIVE_CORE_H */
+
+/* Area-averaged downscale of a packed float image (alpha-weighted colour for
+   4 channels). Returns 0 or -1 on bad arguments. */
+PW_EXPORT int pw_downscale_float (const float *src, int W, int H,
+                                  int channels, float *dst, int pw, int ph);
+
+/* ABI 7: render the VISIBLE region at screen resolution.
+ *
+ * The quads are in FULL-image coordinates. Output pixel (ox, oy) of the
+ * out_w x out_h ARGB32 (premultiplied) surface covers the image point
+ *   (view_x + (ox + 0.5) / vs, view_y + (oy + 0.5) / vs),
+ * i.e. vs = screen pixels per image pixel and (view_x, view_y) is the image
+ * coordinate of the surface's top-left corner.
+ *
+ * `src` is a src_w x src_h float image at scale `ssc` (source pixels per
+ * image pixel; 1.0 = native, 0.5 = half-resolution level). Its top-left
+ * pixel sits at (src_x0, src_y0) in that scaled space, so it may be a
+ * sub-region of the level image. Taps outside the buffer clamp to its edge:
+ * callers must supply a region covering the sampled area (use
+ * pw_quads_required_source for the visible image rect, grown by 2 px).
+ * cubic != 0 selects Catmull-Rom (use when magnifying: vs > ssc), otherwise
+ * bilinear (use on a mip level when minifying). Edge antialiasing is one
+ * SCREEN pixel wide. n == 0 renders the plain image. Returns 0 or -1.
+ */
+/* ABI 8: like pw_quads_render_view, plus the layer size img_w x img_h (image
+   pixels): everything outside [0,img_w] x [0,img_h] starts out transparent
+   instead of repeating the edge pixels (img_w <= 0: unbounded). */
+PW_EXPORT int pw_quads_render_view_ex (const PwQuad *q, int n,
+                                       const float *src, int src_w, int src_h,
+                                       int channels,
+                                       double src_x0, double src_y0,
+                                       double ssc,
+                                       double view_x, double view_y, double vs,
+                                       int cubic, int out_w, int out_h,
+                                       uint32_t *dst, int dst_stride,
+                                       double img_w, double img_h);
+
+PW_EXPORT int pw_quads_render_view (const PwQuad *q, int n,
+                                    const float *src, int src_w, int src_h,
+                                    int channels,
+                                    double src_x0, double src_y0, double ssc,
+                                    double view_x, double view_y, double vs,
+                                    int cubic,
+                                    int out_w, int out_h,
+                                    uint32_t *dst, int dst_stride);
+
+/* One picture of the editor's layer stack: premultiplied ARGB32 (cairo
+ * layout), placed so that source pixel (0,0) starts at (x, y) on screen and
+ * each source pixel covers `zoom` screen pixels. */
+typedef struct
+{
+  const uint32_t *px;
+  int32_t         w, h;           /* also the row stride: w pixels */
+  double          x, y, zoom;
+  double          opacity;        /* 0..1 */
+} PwLayer;
+
+/* Clear dst (out_w x out_h) and composite l[0..n-1] source-over, in order.
+ * Returns 0, or -1 on bad arguments. */
+PW_EXPORT int pw_composite_layers (const PwLayer *l, int n, uint32_t *dst,
+                                   int out_w, int out_h, int dst_stride);
+
+#endif

@@ -1,4 +1,7 @@
-/* test_quads.c - Photoshop-style quad warp core API (pw_quad_prepare,
+/* NOTE: the bruteforce coverage test only requires taps of pixels the
+ * renderer really touches (<= 0.5 px from an edge SEGMENT), see below.
+ *
+ * test_quads.c - Photoshop-style quad warp core API (pw_quad_prepare,
  * pw_quads_warp_row, pw_quads_required_source, pw_quads_render_preview). */
 
 #include "perspective_core.h"
@@ -59,7 +62,7 @@ static float ref_bilin (const float *src, int W, int H, int CH,
 
 static PwQuad quad_make (double s[4][2], double d[4][2])
 {
-  PwQuad q;
+  PwQuad q = {0};
   memset (&q, 0, sizeof (q));
   memcpy (q.s, s, sizeof (q.s));
   memcpy (q.d, d, sizeof (q.d));
@@ -218,7 +221,7 @@ static void test_prepare_validity (void)
 {
   double rect[4][2] = { {0,0},{10,0},{10,10},{0,10} };
 
-  PwQuad q;
+  PwQuad q = {0};
   memcpy (q.s, rect, sizeof (rect)); memcpy (q.d, rect, sizeof (rect));
   CHECK0 (pw_quad_prepare (&q) == 0 && q.ok);
 
@@ -261,7 +264,7 @@ static void test_tiled (void)
   double d1[4][2] = { {9,5},{42,7},{36,26},{5,30} };
   double s2[4][2] = { {0,0},{20,0},{20,15},{0,15} };
   double d2[4][2] = { {2,2},{22,1},{19,16},{1,14} };
-  PwQuad qs[2];
+  PwQuad qs[2] = {0};
   qs[0] = quad_make (s1, d1);
   qs[1] = quad_make (s2, d2);
   int n = 2;
@@ -320,7 +323,7 @@ static void test_coverage_bruteforce (void)
     {
       /* Random valid quad: jittered rectangle corners, retried until
          pw_quad_prepare accepts. */
-      PwQuad q; int tries = 0;
+      PwQuad q = {0}; int tries = 0;
       double cx = rnd_range (8, W - 8), cy = rnd_range (6, H - 6);
       double hx = rnd_range (6, 30), hy = rnd_range (5, 24);
       for (;;)
@@ -383,6 +386,26 @@ static void test_coverage_bruteforce (void)
                   if (cr < m) m = cr;
                 }
               if (m < -0.5) continue; /* identity sample: tap is self */
+              if (m <= 0.0)
+                {
+                  /* Outside the quad: the renderer ramps coverage in only
+                     within 0.5 px of the nearest edge SEGMENT (not the
+                     extended edge line), so check the real distance. */
+                  double best = 1e30;
+                  for (int k = 0; k < 4; k++)
+                    {
+                      int j = (k + 1) & 3;
+                      double ax = q.d[k][0], ay = q.d[k][1];
+                      double ex = q.d[j][0] - ax, ey = q.d[j][1] - ay;
+                      double L2 = ex * ex + ey * ey;
+                      double t = L2 > 0 ? ((px - ax) * ex + (py - ay) * ey) / L2 : 0;
+                      t = t < 0 ? 0 : (t > 1 ? 1 : t);
+                      double dx = px - (ax + t * ex), dy = py - (ay + t * ey);
+                      double d2 = dx * dx + dy * dy;
+                      if (d2 < best) best = d2;
+                    }
+                  if (sqrt (best) >= 0.5) continue; /* renderer skips it */
+                }
             }
             double w = q.Hinv[6] * px + q.Hinv[7] * py + q.Hinv[8];
             if (fabs (w) < 1e-12) continue;
@@ -408,6 +431,53 @@ static void test_coverage_bruteforce (void)
   CHECK (total_pixels > 1000000); /* "millions of pixels" across the run */
 }
 
+/* 7. Read-area efficiency: with a full-image quad under light perspective,
+ * a 256x256 ROI must read < 10% of the source area on average over 16 ROIs.
+ * A union-of-bboxes strategy degenerates to ~100%; each quad's destination
+ * bbox has to be clipped against the ROI before it is mapped back. */
+static void test_read_area (void)
+{
+  const int S = 4096;           /* source image side */
+  const int R = 256;            /* ROI side */
+  PwQuad q = {0};
+  memset (&q, 0, sizeof (q));
+  /* Source quad: the whole image.  Destination: mildly perspective-warped
+   * copy (scale about the centre plus a slight shear) so Hinv stays
+   * well-behaved inside every ROI. */
+  double s[4][2] = { {0, 0}, {(double) S, 0}, {(double) S, (double) S},
+                     {0, (double) S} };
+  for (int i = 0; i < 4; i++)
+    {
+      double u = s[i][0] / (double) S - 0.5, v = s[i][1] / (double) S - 0.5;
+      q.s[i][0] = s[i][0];
+      q.s[i][1] = s[i][1];
+      /* dst = src scaled by ~1.03 with a small shear */
+      q.d[i][0] = (0.5 + u * 1.04 + v * 0.03) * (double) S;
+      q.d[i][1] = (0.5 + v * 1.02 + u * 0.02) * (double) S;
+    }
+  CHECK (pw_quad_prepare (&q) == 0);
+
+  double total_px = 0.0;
+  int nroi = 0;
+  for (int iy = 0; iy < 4; iy++)
+    for (int ix = 0; ix < 4; ix++)
+      {
+        int rx = R / 2 + ix * ((S - R) / 3);
+        int ry = R / 2 + iy * ((S - R) / 3);
+        int x0, y0, x1, y1;
+        CHECK (pw_quads_required_source (&q, 1, S, S, rx, ry, R, R,
+                                         &x0, &y0, &x1, &y1) == 0);
+        CHECK (x0 >= 0 && y0 >= 0 && x1 <= S && y1 <= S);
+        total_px += (double) (x1 - x0) * (y1 - y0);
+        nroi++;
+      }
+
+  double pct = nroi ? total_px / nroi / ((double) S * (double) S) * 100.0
+                    : 1e9;
+  printf ("read area: %.2f%% of source on average (%d ROIs)\n", pct, nroi);
+  CHECK (nroi == 16 && pct < 10.0, "average ROI read area %.2f%% should be < 10%%", pct);
+}
+
 int main (void)
 {
   test_identity ();
@@ -417,6 +487,7 @@ int main (void)
   test_shared_edge ();
   test_tiled ();
   test_coverage_bruteforce ();
+  test_read_area ();
   if (g_fail) { printf ("%d checks failed\n", g_fail); return 1; }
   printf ("quads ok\n");
   return 0;
