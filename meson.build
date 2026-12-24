@@ -8,7 +8,15 @@ inc_perspective = include_directories('src')
 
 pkg_m = meson.get_compiler('c').find_library('m', required: true)
 # OpenMP parallelises the editor preview (optional: falls back to 1 thread).
-pkg_omp = dependency('openmp', required: false)
+# Not on Windows: GIMP does not ship libgomp-1.dll, so the module would not load.
+if host_machine.system() == 'windows'
+  pkg_omp = dependency('', required: false)
+  add_project_arguments(
+    meson.get_compiler('c').get_supported_arguments('-Wno-unknown-pragmas'),
+    language: 'c')
+else
+  pkg_omp = dependency('openmp', required: false)
+endif
 
 lib_perspective = static_library('perspective-core',
   'src/perspective_core.c',

@@ -10,6 +10,10 @@
 #include <string.h>
 #include <stdint.h>
 #include <limits.h>
+#ifdef _WIN32
+# define WIN32_LEAN_AND_MEAN
+# include <windows.h>
+#endif
 
 PW_EXPORT int pw_core_abi (void) { return 9; }
 
@@ -1321,6 +1325,126 @@ pw_quads_required_samples (const PwQuad *q, int n, int src_w, int src_h,
                         x0, y0, x1, y1, 0);
 }
 
+/* ---------------------------------------------------------------------------
+ * Run row (ctx, y) for y in [0, n) on all cores.  Windows uses the system
+ * thread pool (GIMP does not ship libgomp there); elsewhere OpenMP, or a
+ * plain loop without it.  Rows are handed out `chunk` at a time.
+ * ------------------------------------------------------------------------- */
+typedef void (*PwRowFn) (const void *ctx, int y);
+
+#ifdef _WIN32
+typedef struct
+{
+  PwRowFn row;
+  const void *ctx;
+  int n, chunk;
+  volatile LONG next;
+} PwRows;
+
+static void
+pw_rows_run (PwRows *job)
+{
+  for (;;)
+    {
+      int y = (int) InterlockedExchangeAdd (&job->next, job->chunk);
+      if (y >= job->n)
+        return;
+      const int end = job->n - y > job->chunk ? y + job->chunk : job->n;
+      for (; y < end; y++)
+        job->row (job->ctx, y);
+    }
+}
+
+static VOID CALLBACK
+pw_rows_work (PTP_CALLBACK_INSTANCE instance, PVOID data, PTP_WORK work)
+{
+  (void) instance;
+  (void) work;
+  pw_rows_run (data);
+}
+#endif
+
+static void
+pw_parallel_rows (int n, int chunk, PwRowFn row, const void *ctx)
+{
+#ifdef _WIN32
+  PwRows job = { row, ctx, n, chunk, 0 };
+  SYSTEM_INFO info;
+  GetSystemInfo (&info);
+  int helpers = (int) info.dwNumberOfProcessors - 1;
+  if (helpers > (n - 1) / chunk)
+    helpers = (n - 1) / chunk;
+  PTP_WORK work = helpers > 0 ? CreateThreadpoolWork (pw_rows_work, &job, NULL)
+                              : NULL;
+  if (work)
+    for (int i = 0; i < helpers; i++)
+      SubmitThreadpoolWork (work);
+  pw_rows_run (&job);                   /* the caller works too */
+  if (work)
+    {
+      WaitForThreadpoolWorkCallbacks (work, FALSE);
+      CloseThreadpoolWork (work);
+    }
+#else
+# ifdef _OPENMP
+#  pragma omp parallel for schedule(dynamic, chunk)
+# else
+  (void) chunk;
+# endif
+  for (int y = 0; y < n; y++)
+    row (ctx, y);
+#endif
+}
+
+#define PW_PREVIEW_BAND 8
+
+typedef struct
+{
+  const PwQuad *sq;
+  int n;
+  const float *src;
+  int src_w, src_h, channels, out_w, out_h;
+  uint32_t *dst;
+  int dst_stride;
+  volatile int *failed;
+} PwPreviewJob;
+
+/* Warp one band of preview rows, with a scratch row of its own. */
+static void
+preview_band (const void *ctx, int band)
+{
+  const PwPreviewJob *job = ctx;
+  const int channels = job->channels, out_w = job->out_w;
+  float *row = malloc ((size_t) out_w * channels * sizeof (float));
+  if (!row)
+    {
+      *job->failed = 1;
+      return;
+    }
+  const int y0 = band * PW_PREVIEW_BAND;
+  const int y1 = job->out_h - y0 > PW_PREVIEW_BAND ? y0 + PW_PREVIEW_BAND
+                                                   : job->out_h;
+  for (int oy = y0; oy < y1; oy++)
+    {
+      if (pw_quads_warp_row (job->sq, job->n, out_w, job->out_h, job->src,
+                             job->src_w, job->src_h, channels, 0, 0,
+                             job->src_w, job->src_h, oy, out_w, 0, 0,
+                             row) != 0)
+        continue;
+
+      uint32_t *out = job->dst + (size_t) oy * job->dst_stride;
+      for (int ox = 0; ox < out_w; ox++)
+        {
+          const float *p = &row[(size_t) ox * channels];
+          float a = channels == 4 ? p[3] : 1.0f;
+          if (!(a >= 0.0f)) a = 0.0f; else if (a > 1.0f) a = 1.0f;
+          out[ox] = (clut (a) << 24) | (clut (p[0] * a) << 16) |
+                    (clut (p[1] * a) << 8) | clut (p[2] * a);
+        }
+    }
+  free (row);
+}
+
 /* Preview: the quads live in full-image coordinates (full_w x full_h); the
    source buffer is the layer downscaled to src_w x src_h and the output has
    the same size (out == src), so the quads are scaled into preview space and
@@ -1357,43 +1481,11 @@ pw_quads_render_preview (const PwQuad *q, int n, double full_w, double full_h,
         }
     }
 
-  int failed = 0;
-#ifdef _OPENMP
-#pragma omp parallel
-#endif
-  {
-    float *row = malloc ((size_t) out_w * channels * sizeof (float));
-    if (!row)
-      {
-#ifdef _OPENMP
-#pragma omp critical (pw_failed)   /* OpenMP 2.0 (MSVC) has no atomic write */
-#endif
-        failed = 1;
-      }
-#ifdef _OPENMP
-#pragma omp for schedule(dynamic, 8)
-#endif
-    for (int oy = 0; oy < out_h; oy++)
-      {
-        if (!row)
-          continue;
-        if (pw_quads_warp_row (sq, n, out_w, out_h, src, src_w, src_h,
-                               channels, 0, 0, src_w, src_h, oy, out_w, 0, 0,
-                               row) != 0)
-          continue;
-
-        uint32_t *out = dst + (size_t) oy * dst_stride;
-        for (int ox = 0; ox < out_w; ox++)
-          {
-            const float *p = &row[(size_t) ox * channels];
-            float a = channels == 4 ? p[3] : 1.0f;
-            if (!(a >= 0.0f)) a = 0.0f; else if (a > 1.0f) a = 1.0f;
-            out[ox] = (clut (a) << 24) | (clut (p[0] * a) << 16) |
-                      (clut (p[1] * a) << 8) | clut (p[2] * a);
-          }
-      }
-    free (row);
-  }
+  volatile int failed = 0;              /* only ever set to 1 */
+  const PwPreviewJob job = { sq, n, src, src_w, src_h, channels, out_w, out_h,
+                             dst, dst_stride, &failed };
+  pw_parallel_rows ((out_h + PW_PREVIEW_BAND - 1) / PW_PREVIEW_BAND, 1,
+                    preview_band, &job);
 
   free (sq);
   return failed ? -1 : 0;
@@ -1543,6 +1635,127 @@ view_sample (const float *src, int bw, int bh, int channels, int cubic,
     sample_bil_off (src, bh, 0, 0, bw, channels, (float) lx, (float) ly, dst);
 }
 
+typedef struct
+{
+  const PwQuad * q;
+  int n;
+  const float * src;
+  int src_w;
+  int src_h;
+  int channels;
+  double src_x0;
+  double src_y0;
+  double ssc;
+  double view_x;
+  double view_y;
+  double vs;
+  int cubic;
+  int out_w;
+  uint32_t * dst;
+  int dst_stride;
+  double img_w;
+  double img_h;
+  const double (*bb)[4];
+  const double (*sb)[4];
+} PwViewJob;
+
+static void
+view_row (const void *ctx, int oy)
+{
+  const PwViewJob *job = ctx;
+  const PwQuad * q = job->q;
+  int n = job->n;
+  const float * src = job->src;
+  int src_w = job->src_w;
+  int src_h = job->src_h;
+  int channels = job->channels;
+  double src_x0 = job->src_x0;
+  double src_y0 = job->src_y0;
+  double ssc = job->ssc;
+  double view_x = job->view_x;
+  double view_y = job->view_y;
+  double vs = job->vs;
+  int cubic = job->cubic;
+  int out_w = job->out_w;
+  uint32_t * dst = job->dst;
+  int dst_stride = job->dst_stride;
+  double img_w = job->img_w;
+  double img_h = job->img_h;
+  const double (*bb)[4] = job->bb;
+  const double (*sb)[4] = job->sb;
+
+    double py = view_y + (oy + 0.5) / vs;
+    uint32_t *out = dst + (size_t) oy * dst_stride;
+    for (int ox = 0; ox < out_w; ox++)
+      {
+        double px = view_x + (ox + 0.5) / vs;
+        float col[4] = { 0, 0, 0, 1 };
+
+        view_sample (src, src_w, src_h, channels, cubic,
+                     px * ssc - 0.5 - src_x0, py * ssc - 0.5 - src_y0, col);
+
+        if (channels == 4 && img_w > 0.0 && img_h > 0.0)
+          {                       /* outside the layer: transparent */
+            double m = px < img_w - px ? px : img_w - px;
+            double m2 = py < img_h - py ? py : img_h - py;
+            if (m2 < m) m = m2;
+            double cov = 0.5 + m * vs;
+            if (cov < 1.0)
+              col[3] *= (float) (cov < 0.0 ? 0.0 : cov);
+          }
+
+        if (channels == 4)
+          for (int k = 0; k < n; k++)
+            {
+              const PwQuad *qq = &q[k];
+              if (!qq->ok || !qq->vacate)
+                continue;
+              if (px < sb[k][0] || px > sb[k][2] ||
+                  py < sb[k][1] || py > sb[k][3])
+                continue;
+              double v = vacate_cover (qq, px, py, vs);
+              if (v > 0.0)
+                col[3] *= (float) (1.0 - v);
+            }
+
+        for (int k = 0; k < n; k++)
+          {
+            const PwQuad *qq = &q[k];
+            if (!qq->ok)
+              continue;
+            if (px < bb[k][0] || px > bb[k][2] ||
+                py < bb[k][1] || py > bb[k][3])
+              continue;
+            double sd = quad_signed_dist (qq, px, py) * vs; /* screen px */
+            if (sd <= (qq->vacate ? -1.0 : -0.5))
+              continue;
+            double c = (qq->vacate ? 1.0 : 0.5) + sd;
+            if (c > 1.0) c = 1.0; else if (c < 0.0) c = 0.0;
+
+            double w = qq->Hinv[6] * px + qq->Hinv[7] * py + qq->Hinv[8];
+            if (fabs (w) < 1e-12)
+              continue;
+            double sx = (qq->Hinv[0] * px + qq->Hinv[1] * py + qq->Hinv[2]) / w;
+            double sy = (qq->Hinv[3] * px + qq->Hinv[4] * py + qq->Hinv[5]) / w;
+
+            float samp[4] = { 0, 0, 0, 1 };
+            view_sample (src, src_w, src_h, channels, cubic,
+                         sx * ssc - 0.5 - src_x0, sy * ssc - 0.5 - src_y0,
+                         samp);
+            if (qq->vacate && channels == 4)
+              blend_pm (col, samp, c);
+            else
+              for (int ch = 0; ch < channels; ch++)
+                col[ch] = (float) (col[ch] * (1.0 - c) + samp[ch] * c);
+          }
+
+        float a = channels == 4 ? col[3] : 1.0f;
+        if (!(a >= 0.0f)) a = 0.0f; else if (a > 1.0f) a = 1.0f;
+        out[ox] = (clut (a) << 24) | (clut (col[0] * a) << 16) |
+                  (clut (col[1] * a) << 8) | clut (col[2] * a);
+      }
+}
+
 int
 pw_quads_render_view_ex (const PwQuad *q, int n,
                          const float *src, int src_w, int src_h, int channels,
@@ -1596,82 +1809,12 @@ pw_quads_render_view_ex (const PwQuad *q, int n,
     }
 
   int failed = 0;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 8)
-#endif
-  for (int oy = 0; oy < out_h; oy++)
-    {
-      double py = view_y + (oy + 0.5) / vs;
-      uint32_t *out = dst + (size_t) oy * dst_stride;
-      for (int ox = 0; ox < out_w; ox++)
-        {
-          double px = view_x + (ox + 0.5) / vs;
-          float col[4] = { 0, 0, 0, 1 };
+  const PwViewJob job = { q, n, src, src_w, src_h, channels, src_x0, src_y0,
+                          ssc, view_x, view_y, vs, cubic, out_w, dst,
+                          dst_stride, img_w, img_h,
+                          (const double (*)[4]) bb, (const double (*)[4]) sb };
+  pw_parallel_rows (out_h, 8, view_row, &job);
 
-          view_sample (src, src_w, src_h, channels, cubic,
-                       px * ssc - 0.5 - src_x0, py * ssc - 0.5 - src_y0, col);
-
-          if (channels == 4 && img_w > 0.0 && img_h > 0.0)
-            {                       /* outside the layer: transparent */
-              double m = px < img_w - px ? px : img_w - px;
-              double m2 = py < img_h - py ? py : img_h - py;
-              if (m2 < m) m = m2;
-              double cov = 0.5 + m * vs;
-              if (cov < 1.0)
-                col[3] *= (float) (cov < 0.0 ? 0.0 : cov);
-            }
-
-          if (channels == 4)
-            for (int k = 0; k < n; k++)
-              {
-                const PwQuad *qq = &q[k];
-                if (!qq->ok || !qq->vacate)
-                  continue;
-                if (px < sb[k][0] || px > sb[k][2] ||
-                    py < sb[k][1] || py > sb[k][3])
-                  continue;
-                double v = vacate_cover (qq, px, py, vs);
-                if (v > 0.0)
-                  col[3] *= (float) (1.0 - v);
-              }
-
-          for (int k = 0; k < n; k++)
-            {
-              const PwQuad *qq = &q[k];
-              if (!qq->ok)
-                continue;
-              if (px < bb[k][0] || px > bb[k][2] ||
-                  py < bb[k][1] || py > bb[k][3])
-                continue;
-              double sd = quad_signed_dist (qq, px, py) * vs; /* screen px */
-              if (sd <= (qq->vacate ? -1.0 : -0.5))
-                continue;
-              double c = (qq->vacate ? 1.0 : 0.5) + sd;
-              if (c > 1.0) c = 1.0; else if (c < 0.0) c = 0.0;
-
-              double w = qq->Hinv[6] * px + qq->Hinv[7] * py + qq->Hinv[8];
-              if (fabs (w) < 1e-12)
-                continue;
-              double sx = (qq->Hinv[0] * px + qq->Hinv[1] * py + qq->Hinv[2]) / w;
-              double sy = (qq->Hinv[3] * px + qq->Hinv[4] * py + qq->Hinv[5]) / w;
-
-              float samp[4] = { 0, 0, 0, 1 };
-              view_sample (src, src_w, src_h, channels, cubic,
-                           sx * ssc - 0.5 - src_x0, sy * ssc - 0.5 - src_y0,
-                           samp);
-              if (qq->vacate && channels == 4)
-                blend_pm (col, samp, c);
-              else
-                for (int ch = 0; ch < channels; ch++)
-                  col[ch] = (float) (col[ch] * (1.0 - c) + samp[ch] * c);
-            }
-
-          float a = channels == 4 ? col[3] : 1.0f;
-          if (!(a >= 0.0f)) a = 0.0f; else if (a > 1.0f) a = 1.0f;
-          out[ox] = (clut (a) << 24) | (clut (col[0] * a) << 16) |
-                    (clut (col[1] * a) << 8) | clut (col[2] * a);
-        }
-    }
   free (bb);
   free (sb);
   return failed ? -1 : 0;
@@ -1735,6 +1878,73 @@ cover_range (double start, double size, int limit, int *a, int *b)
   *b = hi <= 0 ? 0 : hi >= limit ? limit : (int) hi;
 }
 
+typedef struct
+{
+  const PwLayer * l;
+  int n;
+  uint32_t * dst;
+  int out_w;
+  int out_h;
+  int dst_stride;
+} PwCompositeJob;
+
+static void
+composite_row (const void *ctx, int oy)
+{
+  const PwCompositeJob *job = ctx;
+  const PwLayer * l = job->l;
+  int n = job->n;
+  uint32_t * dst = job->dst;
+  int out_w = job->out_w;
+  int out_h = job->out_h;
+  int dst_stride = job->dst_stride;
+
+    uint32_t *row = dst + (size_t) oy * dst_stride;
+    memset (row, 0, (size_t) out_w * sizeof *row);
+    for (int k = 0; k < n; k++)
+      {
+        const PwLayer *p = &l[k];
+        double op = p->opacity > 1.0 ? 1.0 : p->opacity;
+        if (!(op > 0.0))
+          continue;
+        const uint32_t a = (uint32_t) (op * 255.0 + 0.5);
+        int x0, x1, y0, y1;
+        cover_range (p->x, p->w * p->zoom, out_w, &x0, &x1);
+        cover_range (p->y, p->h * p->zoom, out_h, &y0, &y1);
+        if (oy < y0 || oy >= y1 || x0 >= x1)
+          continue;
+
+        if (p->zoom == 1.0 && p->x == floor (p->x) && p->y == floor (p->y))
+          {                                   /* 1:1, no resampling */
+            const uint32_t *src = p->px + (size_t) (oy - (int) p->y) * p->w;
+            const int off = (int) p->x;
+            for (int ox = x0; ox < x1; ox++)
+              over_px (&row[ox], src[ox - off], a);
+            continue;
+          }
+
+        /* bilinear, 16.16 fixed point, edges clamped */
+        const double inv = 1.0 / p->zoom;
+        double v = (oy + 0.5 - p->y) * inv - 0.5;
+        if (v < 0.0) v = 0.0; else if (v > p->h - 1) v = p->h - 1;
+        const int iy = (int) v;
+        const uint32_t ty = (uint32_t) ((v - iy) * 256.0);
+        const uint32_t *r0 = p->px + (size_t) iy * p->w;
+        const uint32_t *r1 = iy + 1 < p->h ? r0 + p->w : r0;
+        const int64_t step = (int64_t) (inv * 65536.0);
+        const int64_t last = (int64_t) (p->w - 1) << 16;
+        int64_t u = (int64_t) (((x0 + 0.5 - p->x) * inv - 0.5) * 65536.0);
+        for (int ox = x0; ox < x1; ox++, u += step)
+          {
+            int64_t c = u < 0 ? 0 : u > last ? last : u;
+            int ix = (int) (c >> 16), ix1 = ix + 1 < p->w ? ix + 1 : ix;
+            uint32_t tx = (uint32_t) ((c >> 8) & 0xff);
+            over_px (&row[ox], mix_px (mix_px (r0[ix], r0[ix1], tx),
+                                       mix_px (r1[ix], r1[ix1], tx), ty), a);
+          }
+      }
+}
+
 PW_EXPORT int
 pw_composite_layers (const PwLayer *l, int n, uint32_t *dst,
                      int out_w, int out_h, int dst_stride)
@@ -1747,55 +1957,8 @@ pw_composite_layers (const PwLayer *l, int n, uint32_t *dst,
         !isfinite (l[k].x) || !isfinite (l[k].y))
       return -1;
 
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static)
-#endif
-  for (int oy = 0; oy < out_h; oy++)
-    {
-      uint32_t *row = dst + (size_t) oy * dst_stride;
-      memset (row, 0, (size_t) out_w * sizeof *row);
-      for (int k = 0; k < n; k++)
-        {
-          const PwLayer *p = &l[k];
-          double op = p->opacity > 1.0 ? 1.0 : p->opacity;
-          if (!(op > 0.0))
-            continue;
-          const uint32_t a = (uint32_t) (op * 255.0 + 0.5);
-          int x0, x1, y0, y1;
-          cover_range (p->x, p->w * p->zoom, out_w, &x0, &x1);
-          cover_range (p->y, p->h * p->zoom, out_h, &y0, &y1);
-          if (oy < y0 || oy >= y1 || x0 >= x1)
-            continue;
+  const PwCompositeJob job = { l, n, dst, out_w, out_h, dst_stride };
+  pw_parallel_rows (out_h, 16, composite_row, &job);
 
-          if (p->zoom == 1.0 && p->x == floor (p->x) && p->y == floor (p->y))
-            {                                   /* 1:1, no resampling */
-              const uint32_t *src = p->px + (size_t) (oy - (int) p->y) * p->w;
-              const int off = (int) p->x;
-              for (int ox = x0; ox < x1; ox++)
-                over_px (&row[ox], src[ox - off], a);
-              continue;
-            }
-
-          /* bilinear, 16.16 fixed point, edges clamped */
-          const double inv = 1.0 / p->zoom;
-          double v = (oy + 0.5 - p->y) * inv - 0.5;
-          if (v < 0.0) v = 0.0; else if (v > p->h - 1) v = p->h - 1;
-          const int iy = (int) v;
-          const uint32_t ty = (uint32_t) ((v - iy) * 256.0);
-          const uint32_t *r0 = p->px + (size_t) iy * p->w;
-          const uint32_t *r1 = iy + 1 < p->h ? r0 + p->w : r0;
-          const int64_t step = (int64_t) (inv * 65536.0);
-          const int64_t last = (int64_t) (p->w - 1) << 16;
-          int64_t u = (int64_t) (((x0 + 0.5 - p->x) * inv - 0.5) * 65536.0);
-          for (int ox = x0; ox < x1; ox++, u += step)
-            {
-              int64_t c = u < 0 ? 0 : u > last ? last : u;
-              int ix = (int) (c >> 16), ix1 = ix + 1 < p->w ? ix + 1 : ix;
-              uint32_t tx = (uint32_t) ((c >> 8) & 0xff);
-              over_px (&row[ox], mix_px (mix_px (r0[ix], r0[ix1], tx),
-                                         mix_px (r1[ix], r1[ix1], tx), ty), a);
-            }
-        }
-    }
   return 0;
 }
