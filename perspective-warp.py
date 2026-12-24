@@ -131,6 +131,9 @@ def _core_candidate_paths():
     for d in os.environ.get("GEGL_PATH", "").split(os.pathsep):
         if d:
             dirs.append(d)
+    data = os.environ.get("XDG_DATA_HOME", "")    # Flatpak / Snap
+    if data:
+        dirs.append(os.path.join(data, "gegl-0.4", "plug-ins"))
     home = os.path.expanduser("~")
     dirs += [os.path.join(home, ".local", "share", "gegl-0.4", "plug-ins"),
              os.path.join(home, ".local", "lib"),
@@ -182,7 +185,6 @@ def load_native_core(abi=PW_CORE_ABI, paths=None):
     if failures:
         return None, "native core could not be loaded: " + "; ".join(failures)
     return None, "native core not found"
-
 
 
 # Geometry helpers
@@ -269,7 +271,6 @@ def quad_grid_lines(pts, div=4):
             if p and q:
                 segs.append((p, q))
     return segs
-
 
 
 # Quad document
@@ -451,6 +452,64 @@ class QuadDoc:
         ch = {v: (self.verts[v][2] + dx, self.verts[v][3] + dy)
               for v in self.quads[qi]}
         return self._try_set(1, ch)
+
+    # -- straight (vertical / horizontal) sides --
+    STRAIGHT_TOL = 0.01       # image px
+
+    def side_orientation(self, a, b):
+        """'v' or 'h': which of the two the warped side a-b is closer to."""
+        dx = self.verts[b][2] - self.verts[a][2]
+        dy = self.verts[b][3] - self.verts[a][3]
+        return "v" if abs(dx) <= abs(dy) else "h"
+
+    def sides(self):
+        """Every quad side once, as sorted vertex pairs."""
+        return sorted({tuple(sorted((q[e], q[(e + 1) % 4])))
+                       for q in self.quads for e in range(4)})
+
+    def straighten(self, sides):
+        """Make sides [(a, b, 'v' | 'h')] exactly vertical / horizontal in the
+        destination.  Vertices joined by such sides get the mean x (vertical)
+        or y (horizontal), so shared corners stay shared, and vertices tied to
+        a side stay on it.  False when a quad would stop being convex."""
+        ties = self.edge_ties(1)
+        wanted = {(min(a, b), max(a, b), o) for a, b, o in sides}
+        changes, fixed = {}, set()
+        for k, o in ((0, "v"), (1, "h")):
+            parent = {}
+
+            def find(v):
+                while parent.setdefault(v, v) != v:
+                    v = parent[v]
+                return v
+
+            for a, b, oo in wanted:
+                if oo == o:
+                    parent[find(a)] = find(b)
+            for v, a, b, _t in ties:
+                if (min(a, b), max(a, b), o) in wanted:
+                    parent[find(v)] = find(a)
+            groups = {}
+            for v in list(parent):
+                groups.setdefault(find(v), []).append(v)
+            for members in groups.values():
+                mean = sum(self.verts[v][2 + k] for v in members) / len(members)
+                for v in members:
+                    changes.setdefault(v, list(self.verts[v][2:4]))[k] = mean
+                    fixed.add((v, k))
+        for v, a, b, t in ties:
+            if a not in changes and b not in changes:
+                continue
+            pa = changes.get(a, self.verts[a][2:4])
+            pb = changes.get(b, self.verts[b][2:4])
+            pos = changes.setdefault(v, list(self.verts[v][2:4]))
+            for k in (0, 1):
+                if (v, k) not in fixed:
+                    pos[k] = pa[k] + t * (pb[k] - pa[k])
+        if not changes:
+            return False
+        return self._try_set(1, {v: tuple(p) for v, p in changes.items()},
+                             follow=False)
 
     # -- structure edits --
     def nearest_vertex_src(self, x, y, r, exclude=()):
@@ -1076,6 +1135,8 @@ class PerspectiveEditor:
         self.axis_lock = None      # Shift+X/Y/Z: moves stay in the plane _|_ axis
         self._orient_cache = (None, IDENT)
         self.view_w = 0            # canvas width in px (gizmo is top-right)
+        self.locks = {}            # Shift+click: {(a, b): 'v' | 'h'}
+        self._lock_quads = ()      # quads the lock indices refer to
 
     # -- mode / history --
     def set_mode(self, mode):
@@ -1138,6 +1199,7 @@ class PerspectiveEditor:
         self.cancel_drag()
         snap = self.doc.snapshot()
         self.doc.reset_warp()
+        self.locks = {}
         if self.doc.snapshot()[0] != snap[0]:
             self.push_undo(snap)
             return True
@@ -1150,6 +1212,75 @@ class PerspectiveEditor:
             self.push_undo(snap)
             return True
         return False
+
+    # -- straighten / locked sides --
+    def active_locks(self):
+        """Locks that still hold.  A side that is no longer straight (undo,
+        rotation, reset) or a changed quad list makes a lock inactive."""
+        d = self.doc
+        if tuple(d.quads) != self._lock_quads:
+            return {}
+        return {(a, b): o for (a, b), o in self.locks.items()
+                if abs(d.verts[a][2 if o == "v" else 3]
+                       - d.verts[b][2 if o == "v" else 3])
+                <= d.STRAIGHT_TOL}
+
+    def auto_straighten(self, vertical=False, horizontal=False):
+        """Warp: straighten all near-vertical and/or near-horizontal sides."""
+        if self.mode != self.WARP:
+            return False
+        self.cancel_drag()
+        doc = self.doc
+        want = {o for o, on in (("v", vertical), ("h", horizontal)) if on}
+        sides = [(a, b, o) for a, b in doc.sides()
+                 for o in (doc.side_orientation(a, b),) if o in want]
+        sides += [(a, b, o) for (a, b), o in self.active_locks().items()]
+        snap = doc.snapshot()
+        if not doc.straighten(sides) or doc.verts == snap[0]:
+            return False
+        self.push_undo(snap)
+        return True
+
+    def toggle_side_lock(self, qi, e):
+        """Shift+click a side: straighten it and keep it straight while its
+        corners are dragged; click again to release."""
+        doc = self.doc
+        a, b = sorted((doc.quads[qi][e], doc.quads[qi][(e + 1) % 4]))
+        locks = self.active_locks()
+        if (a, b) in locks:
+            del locks[(a, b)]
+        else:
+            o = doc.side_orientation(a, b)
+            snap = doc.snapshot()
+            sides = [(i, j, k) for (i, j), k in locks.items()] + [(a, b, o)]
+            if not doc.straighten(sides):
+                return False
+            if doc.verts != snap[0]:
+                self.push_undo(snap)
+            locks[(a, b)] = o
+        self.locks, self._lock_quads = locks, tuple(doc.quads)
+        return True
+
+    def _apply_locks(self, locks, changes):
+        """Extend a destination move so locked sides stay straight: whatever
+        is joined to a moved corner by a vertical (horizontal) lock takes its
+        x (y)."""
+        out = {v: list(p) for v, p in changes.items()}
+        for k, o in ((0, "v"), (1, "h")):
+            todo = list(changes)
+            done = set(todo)
+            while todo:
+                v = todo.pop()
+                for (a, b), oo in locks.items():
+                    if oo != o or v not in (a, b):
+                        continue
+                    w = b if v == a else a
+                    if w not in done:
+                        done.add(w)
+                        todo.append(w)
+                        out.setdefault(
+                            w, list(self.doc.verts[w][2:4]))[k] = out[v][k]
+        return {v: tuple(p) for v, p in out.items()}
 
     # -- hit testing --
     def _side(self):
@@ -1414,6 +1545,13 @@ class PerspectiveEditor:
             if vid is not None:                    # Ctrl + corner = rotate all
                 self.drag = self._rot_init("ball", p0)
                 return "rotate"
+        if self.mode == self.WARP and shift and self.hit_vertex(sx, sy) is None:
+            hit = self.hit_edge_mid(sx, sy) or self.hit_edge(sx, sy)
+            if hit is not None:
+                doc.selected = hit[0]
+                self.toggle_side_lock(*hit)
+                self._press_snap = None
+                return "lock"
         if self.mode == self.WARP and alt and doc.quads:
             used = {v for q in doc.quads for v in q}
             init = {v: (doc.verts[v][2], doc.verts[v][3]) for v in used}
@@ -1780,6 +1918,10 @@ class PerspectiveEditor:
                         d["snap"] = mark
                         return True
             return self.doc._try_set(0, ch, carry=True)
+        if d["kind"] in ("vertex", "edge", "quad"):
+            if "locks" not in d:           # fixed for the whole drag
+                d["locks"] = self.active_locks()
+            ch = self._apply_locks(d["locks"], ch)
         return self.doc.set_dst(ch)
 
     def _snap_target(self, vid, x, y):
@@ -1894,7 +2036,6 @@ class PerspectiveEditor:
 
 # Backwards-compatible name used by older tests.
 PerspectiveWarpDialog = PerspectiveEditor
-
 
 # GIMP / GTK
 PLUG_IN_PROC = "plug-in-perspective-warp"
@@ -2326,6 +2467,20 @@ if _HAVE_GIMP:
             self.b_layout.connect("toggled", self._on_mode)
             for w in (self.b_layout, self.b_warp):
                 bar.pack_start(w, False, False, 0)
+            self.straight_btns = []
+            for label, tip, kw in (
+                    ("|||", "Straighten near-vertical sides",
+                     {"vertical": True}),
+                    ("\u2261", "Level near-horizontal sides",
+                     {"horizontal": True}),
+                    ("#", "Straighten both",
+                     {"vertical": True, "horizontal": True})):
+                b = Gtk.Button.new_with_label(label)
+                b.set_tooltip_text(tip + " (Warp mode). Shift+click a side "
+                                   "to straighten and lock just that one.")
+                b.connect("clicked", self._on_straighten, kw)
+                bar.pack_start(b, False, False, 0)
+                self.straight_btns.append(b)
             for label, cb in (("Whole image", self._on_whole),
                               ("Delete quad", self._on_delete),
                               ("Reset warp", self._on_reset),
@@ -2451,12 +2606,16 @@ if _HAVE_GIMP:
 
         def _update_ui(self):
             self.ok_btn.set_sensitive(bool(self.ed.doc.quads))
+            for b in self.straight_btns:
+                b.set_sensitive(self.ed.mode == PerspectiveEditor.WARP
+                                and bool(self.ed.doc.quads))
             if self.ed.mode == PerspectiveEditor.LAYOUT:
                 text = ("Drag: draw a quad / move a corner or side. "
                         "Shift+side: lengthen along perspective. "
                         "Wheel: pan, Ctrl+wheel: zoom.")
             else:
-                text = ("Drag corner/side/inside; Alt: move all; Ctrl+corner: "
+                text = ("Drag corner/side/inside; Shift+click side: lock "
+                        "straight; Alt: move all; Ctrl+corner: "
                         "rotate. R (R R): rotate, X/Y/Z axis, type angle / "
                         "arrows / wheel, Enter/Esc. Shift+X/Y/Z: lock. "
                         "Wheel: pan, Ctrl+wheel: zoom.")
@@ -2689,6 +2848,12 @@ if _HAVE_GIMP:
         def _on_delete(self, *_):
             self.ed.delete_selected()
             self._update_ui()
+
+        def _on_straighten(self, _btn, kw):
+            self.ed.auto_straighten(**kw)
+            self._update_ui()
+            self._schedule_idle()
+            self.area.grab_focus()
 
         def _on_reset(self, *_):
             self.ed.reset_warp()
@@ -3030,6 +3195,12 @@ if _HAVE_GIMP:
                         cr.set_source_rgb(0.1, 0.1, 0.1)
                         cr.set_line_width(1)
                         cr.stroke()
+            if warped:                                   # locked sides
+                locked = [(v.to_screen(*doc.verts[a][2:4]),
+                           v.to_screen(*doc.verts[b][2:4]))
+                          for a, b in ed.active_locks()]
+                if locked:
+                    stroke_lines(locked, (0.2, 0.85, 1.0), 3.0)
             poly = ed.rubber_polygon()
             if poly:
                 sp = [v.to_screen(x, y) for x, y in poly]

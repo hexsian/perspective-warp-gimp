@@ -15,6 +15,7 @@ Perspective Warp as a non-destructive GIMP filter. Draw quads over the planes of
 ## Features
 
 * Auto-merge of nearby corners, and edge snapping (distance adjustable from 2 to 40 screen pixels)
+* One-click straightening of near-vertical and near-horizontal sides, and Shift+click side locks
 * Auto-expand: grows the layer so the warped result is not cut off
 * Modal 3-D rotation (roll and trackball) with axis constraints and typed angles
 * Navigation gizmo
@@ -29,6 +30,12 @@ Perspective Warp as a non-destructive GIMP filter. Draw quads over the planes of
 * Development files for GEGL 0.4 and GLib
 * GTK 3 development files (optional, needed for [re-editing from the fx list](#re-editing-from-the-fx-list))
 * OpenMP (optional)
+
+On Arch or CachyOS:
+
+```sh
+sudo pacman -S --needed base-devel meson ninja gegl gtk3 python-gobject python-cairo
+```
 
 ## Install from a release zip
 
@@ -98,6 +105,8 @@ The build produces `perspective-warp.dll`. It goes in `%LOCALAPPDATA%\gegl-0.4\p
 | Action | Control |
 |---|---|
 | Move a corner, side or quad | Drag it |
+| Straighten vertical / horizontal / both | `\|\|\|` / `≡` / `#` buttons |
+| Straighten one side and keep it straight (click again to release) | `Shift` + click the side |
 | Move the whole warp | `Alt` + drag |
 | Free rotation of the whole warp | `Ctrl` + drag a corner |
 | Lock moves to the plane perpendicular to an axis | `Shift+X` / `Shift+Y` / `Shift+Z` (lasts for one move) |

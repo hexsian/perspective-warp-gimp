@@ -1506,6 +1506,79 @@ class T17Composite(unittest.TestCase):
                          ["a", "a", "b", "c"])
 
 
+class T19Straighten(unittest.TestCase):
+    def make(self):
+        ed = pw.PerspectiveEditor(400, 300)
+        d = ed.doc
+        # two quads sharing the slightly tilted middle side
+        d.verts = [[0, 0, 10, 10], [1, 0, 104, 14], [1, 1, 96, 108],
+                   [0, 1, 4, 100], [2, 0, 200, 8], [2, 1, 206, 103]]
+        d.verts = [[v[2], v[3], v[2], v[3]] for v in d.verts]
+        d.quads = [(0, 1, 2, 3), (1, 4, 5, 2)]
+        ed.set_mode(ed.WARP)
+        return ed
+
+    def assertStraight(self, ed, pairs, k):
+        for a, b in pairs:
+            self.assertAlmostEqual(ed.doc.verts[a][k], ed.doc.verts[b][k])
+
+    def test_vertical_only_keeps_y(self):
+        ed = self.make()
+        ys = [v[3] for v in ed.doc.verts]
+        self.assertTrue(ed.auto_straighten(vertical=True))
+        self.assertStraight(ed, [(0, 3), (1, 2), (4, 5)], 2)
+        self.assertEqual(ys, [v[3] for v in ed.doc.verts])
+        self.assertTrue(ed.undo())
+        self.assertNotEqual(ed.doc.verts[1][2], ed.doc.verts[2][2])
+
+    def test_both(self):
+        ed = self.make()
+        self.assertTrue(ed.auto_straighten(vertical=True, horizontal=True))
+        self.assertStraight(ed, [(0, 3), (1, 2), (4, 5)], 2)
+        self.assertStraight(ed, [(0, 1), (1, 4), (3, 2), (2, 5)], 3)
+        self.assertFalse(ed.auto_straighten(vertical=True, horizontal=True))
+
+    def test_layout_mode_does_nothing(self):
+        ed = self.make()
+        ed.set_mode(ed.LAYOUT)
+        self.assertFalse(ed.auto_straighten(vertical=True))
+
+    def test_tied_vertex_stays_on_its_side(self):
+        ed = self.make()
+        d = ed.doc
+        mid = [(d.verts[1][0] + d.verts[2][0]) / 2,
+               (d.verts[1][1] + d.verts[2][1]) / 2]
+        d.quads = [(0, 1, 2, 3), (6, 4, 5, 7)]
+        d.verts += [mid + mid, [100, 200, 100, 200]]
+        self.assertEqual([t[0] for t in d.edge_ties(1)], [6])
+        self.assertTrue(ed.auto_straighten(vertical=True, horizontal=True))
+        self.assertStraight(ed, [(1, 2), (1, 6)], 2)
+
+    def test_shift_click_locks_and_partner_follows(self):
+        ed = self.make()
+        v = ed.doc.verts
+        mx, my = (v[1][2] + v[2][2]) / 2, (v[1][3] + v[2][3]) / 2
+        self.assertEqual(ed.press(*ed.view.to_screen(mx, my), shift=True),
+                         "lock")
+        self.assertEqual(ed.active_locks(), {(1, 2): "v"})
+        y2 = ed.doc.verts[2][3]
+        p = ed.doc.verts[1][2:4]
+        self.assertEqual(ed.press(*ed.view.to_screen(*p)), "vertex")
+        ed.drag_to(*ed.view.to_screen(p[0] + 7, p[1] + 3))
+        ed.release()
+        self.assertAlmostEqual(ed.doc.verts[2][2], ed.doc.verts[1][2])
+        self.assertAlmostEqual(ed.doc.verts[1][2], p[0] + 7)
+        self.assertEqual(ed.doc.verts[2][3], y2)
+        self.assertTrue(ed.toggle_side_lock(0, 1))       # release the lock
+        self.assertEqual(ed.active_locks(), {})
+
+    def test_reset_clears_locks(self):
+        ed = self.make()
+        ed.toggle_side_lock(0, 1)
+        ed.reset_warp()
+        self.assertEqual(ed.locks, {})
+
+
 class T18Watcher(unittest.TestCase):
     def test_single_filter(self):
         self.assertEqual(pw.choose_filter_id([(7, "a")]), 7)
