@@ -1201,13 +1201,13 @@ required_impl (const PwQuad *q, int n, int src_w, int src_h,
       n < 0 || src_w < 1 || src_h < 1 || roi_w < 1 || roi_h < 1)
     return -1;
 
-  long ax0 = (long) roi_x - 1, ay0 = (long) roi_y - 1;
-  long ax1 = (long) roi_x + roi_w + 1, ay1 = (long) roi_y + roi_h + 1;
+  int64_t ax0 = (int64_t) roi_x - 1, ay0 = (int64_t) roi_y - 1;
+  int64_t ax1 = (int64_t) roi_x + roi_w + 1, ay1 = (int64_t) roi_y + roi_h + 1;
   int any = 0;
   if (!seed_roi)
     {
-      ax0 = ay0 = (long) 1 << 40;
-      ax1 = ay1 = -((long) 1 << 40);
+      ax0 = ay0 = INT64_MAX;
+      ax1 = ay1 = -INT64_MAX;
     }
 
   const double cx0 = roi_x + 0.5, cy0 = roi_y + 0.5;
@@ -1281,10 +1281,10 @@ required_impl (const PwQuad *q, int n, int src_w, int src_h,
       if (by0 < -1e9) by0 = -1e9;
       if (bx1 > 1e9) bx1 = 1e9;
       if (by1 > 1e9) by1 = 1e9;
-      if ((long) bx0 < ax0) ax0 = (long) bx0;
-      if ((long) by0 < ay0) ay0 = (long) by0;
-      if ((long) bx1 > ax1) ax1 = (long) bx1;
-      if ((long) by1 > ay1) ay1 = (long) by1;
+      if ((int64_t) bx0 < ax0) ax0 = (int64_t) bx0;
+      if ((int64_t) by0 < ay0) ay0 = (int64_t) by0;
+      if ((int64_t) bx1 > ax1) ax1 = (int64_t) bx1;
+      if ((int64_t) by1 > ay1) ay1 = (int64_t) by1;
     }
 
   if (!seed_roi && !any)

@@ -15,11 +15,11 @@ static int g_fail = 0;
     printf ("\n"); g_fail++; } } while (0)
 
 /* Deterministic LCG so runs are reproducible. */
-static unsigned long g_rng = 1u;
-static void rng_seed (unsigned long s) { g_rng = s * 2654435761UL + 1u; }
+static unsigned long long g_rng = 1u;
+static void rng_seed (unsigned long long s) { g_rng = s * 2654435761ULL + 1u; }
 static double rnd (void)
 {
-  g_rng = g_rng * 6364136223846793005UL + 1442695040888963407UL;
+  g_rng = g_rng * 6364136223846793005ULL + 1442695040888963407ULL;
   return (double) ((g_rng >> 33) & 0xFFFFFF) / 16777215.0;
 }
 static int rnd_int (int a, int b) { return a + (int) (rnd () * (b - a + 1e-9)); }
