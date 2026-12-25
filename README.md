@@ -6,6 +6,12 @@ Perspective Warp as a non-destructive GIMP filter. Draw quads over the planes of
 * **Interactive editor**: a Python (GTK 3) window with a live preview.
 * **Native core**: written in C, with a multi-threaded preview (OpenMP on Linux, the system thread pool on Windows). One shared library serves both the GEGL operation and the editor.
 
+## Demo
+
+
+https://github.com/user-attachments/assets/33a6cdd4-07ee-4987-b8cb-289a257e9be9
+
+
 ## How it works
 
 1. **Layout**: draw one quad over each plane. Quads can share corners and edges.
