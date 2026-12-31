@@ -13,6 +13,10 @@
 #ifdef _WIN32
 # define WIN32_LEAN_AND_MEAN
 # include <windows.h>
+#else
+# include <pthread.h>
+# include <stdatomic.h>
+# include <unistd.h>
 #endif
 
 PW_EXPORT int pw_core_abi (void) { return 9; }
@@ -1326,19 +1330,26 @@ pw_quads_required_samples (const PwQuad *q, int n, int src_w, int src_h,
 }
 
 /* ---------------------------------------------------------------------------
- * Run row (ctx, y) for y in [0, n) on all cores.  Windows uses the system
- * thread pool (GIMP does not ship libgomp there); elsewhere OpenMP, or a
- * plain loop without it.  Rows are handed out `chunk` at a time.
+ * Run row (ctx, y) for y in [0, n) on all cores; rows are handed out `chunk`
+ * at a time.  Windows uses the system thread pool.  Elsewhere the helper
+ * threads are started and joined inside the call, so none of them outlives it
+ * (nothing to shut down when the module is unloaded).  If a thread cannot be
+ * started, the others and the caller do its share.
  * ------------------------------------------------------------------------- */
 typedef void (*PwRowFn) (const void *ctx, int y);
 
-#ifdef _WIN32
+#define PW_MAX_HELPERS 63
+
 typedef struct
 {
   PwRowFn row;
   const void *ctx;
   int n, chunk;
+#ifdef _WIN32
   volatile LONG next;
+#else
+  atomic_int next;
+#endif
 } PwRows;
 
 static void
@@ -1346,7 +1357,11 @@ pw_rows_run (PwRows *job)
 {
   for (;;)
     {
+#ifdef _WIN32
       int y = (int) InterlockedExchangeAdd (&job->next, job->chunk);
+#else
+      int y = atomic_fetch_add (&job->next, job->chunk);
+#endif
       if (y >= job->n)
         return;
       const int end = job->n - y > job->chunk ? y + job->chunk : job->n;
@@ -1355,6 +1370,25 @@ pw_rows_run (PwRows *job)
     }
 }
 
+/* Threads worth adding to the caller for n rows. */
+static int
+pw_helper_count (int n, int chunk)
+{
+#ifdef _WIN32
+  SYSTEM_INFO info;
+  GetSystemInfo (&info);
+  int helpers = (int) info.dwNumberOfProcessors - 1;
+#else
+  int helpers = (int) sysconf (_SC_NPROCESSORS_ONLN) - 1;
+#endif
+  if (helpers > (n - 1) / chunk)
+    helpers = (n - 1) / chunk;
+  if (helpers > PW_MAX_HELPERS)
+    helpers = PW_MAX_HELPERS;
+  return helpers > 0 ? helpers : 0;
+}
+
+#ifdef _WIN32
 static VOID CALLBACK
 pw_rows_work (PTP_CALLBACK_INSTANCE instance, PVOID data, PTP_WORK work)
 {
@@ -1362,18 +1396,21 @@ pw_rows_work (PTP_CALLBACK_INSTANCE instance, PVOID data, PTP_WORK work)
   (void) work;
   pw_rows_run (data);
 }
+#else
+static void *
+pw_rows_thread (void *data)
+{
+  pw_rows_run (data);
+  return NULL;
+}
 #endif
 
 static void
 pw_parallel_rows (int n, int chunk, PwRowFn row, const void *ctx)
 {
-#ifdef _WIN32
   PwRows job = { row, ctx, n, chunk, 0 };
-  SYSTEM_INFO info;
-  GetSystemInfo (&info);
-  int helpers = (int) info.dwNumberOfProcessors - 1;
-  if (helpers > (n - 1) / chunk)
-    helpers = (n - 1) / chunk;
+  const int helpers = pw_helper_count (n, chunk);
+#ifdef _WIN32
   PTP_WORK work = helpers > 0 ? CreateThreadpoolWork (pw_rows_work, &job, NULL)
                               : NULL;
   if (work)
@@ -1386,13 +1423,14 @@ pw_parallel_rows (int n, int chunk, PwRowFn row, const void *ctx)
       CloseThreadpoolWork (work);
     }
 #else
-# ifdef _OPENMP
-#  pragma omp parallel for schedule(dynamic, chunk)
-# else
-  (void) chunk;
-# endif
-  for (int y = 0; y < n; y++)
-    row (ctx, y);
+  pthread_t thread[PW_MAX_HELPERS];
+  int started = 0;
+  while (started < helpers &&
+         pthread_create (&thread[started], NULL, pw_rows_thread, &job) == 0)
+    started++;
+  pw_rows_run (&job);                   /* the caller works too */
+  for (int i = 0; i < started; i++)
+    pthread_join (thread[i], NULL);
 #endif
 }
 

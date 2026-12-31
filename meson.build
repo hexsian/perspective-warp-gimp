@@ -7,26 +7,26 @@ project('perspective-warp', 'c',
 inc_perspective = include_directories('src')
 
 pkg_m = meson.get_compiler('c').find_library('m', required: true)
-# OpenMP parallelises the editor preview (optional: falls back to 1 thread).
-# Not on Windows: GIMP does not ship libgomp-1.dll, so the module would not load.
-if host_machine.system() == 'windows'
-  pkg_omp = dependency('', required: false)
-  add_project_arguments(
-    meson.get_compiler('c').get_supported_arguments('-Wno-unknown-pragmas'),
-    language: 'c')
-else
-  pkg_omp = dependency('openmp', required: false)
-endif
+# The editor preview is multi-threaded: pthreads here, the system thread pool
+# on Windows (no library needed).
+pkg_threads = dependency('threads')
+
+# The core does all the pixel work: always optimise it for speed, whatever the
+# build type. These flags do not change the output (no -ffast-math).
+core_c_args = meson.get_compiler('c').get_supported_arguments(
+  '-fno-math-errno', '-fno-trapping-math')
 
 lib_perspective = static_library('perspective-core',
   'src/perspective_core.c',
   include_directories: inc_perspective,
-  dependencies: [pkg_m, pkg_omp],
+  dependencies: [pkg_m, pkg_threads],
+  c_args: core_c_args,
+  override_options: ['optimization=3'],
   pic: true)
 
 lib_perspective_dep = declare_dependency(
   link_with: lib_perspective,
-  dependencies: [pkg_m, pkg_omp],
+  dependencies: [pkg_m, pkg_threads],
   include_directories: inc_perspective)
 
 pkg_gegl = dependency('gegl-0.4')
@@ -63,7 +63,7 @@ endif
 pw_module = shared_module('perspective-warp',
   'gegl/perspective-warp.c',
   include_directories: inc_perspective,
-  dependencies: [pkg_gegl, pkg_glib, pkg_gtk, pkg_m, pkg_omp],
+  dependencies: [pkg_gegl, pkg_glib, pkg_gtk, pkg_m, pkg_threads],
   link_args: watch_link_args,
   link_whole: lib_perspective,
   name_prefix: '',

@@ -1,10 +1,10 @@
 # Perspective Warp for GIMP 3.2
 
-Perspective Warp as a non-destructive GIMP filter. Draw quads over the planes of an image, then drag their corners to change the perspective.
+Photoshop-style Perspective Warp as a non-destructive GIMP filter. Draw quads over the planes of an image, then drag their corners to change the perspective.
 
 * **Layer effect**: a GEGL operation, `custom:perspective-warp`, so the warp stays editable in the layer's **fx** list.
 * **Interactive editor**: a Python (GTK 3) window with a live preview.
-* **Native core**: written in C, with a multi-threaded preview (OpenMP on Linux, the system thread pool on Windows). One shared library serves both the GEGL operation and the editor.
+* **Native core**: written in C, with a multi-threaded preview (POSIX threads on Linux, the system thread pool on Windows). One shared library serves both the GEGL operation and the editor.
 
 ## Demo
 
@@ -35,7 +35,6 @@ https://github.com/user-attachments/assets/33a6cdd4-07ee-4987-b8cb-289a257e9be9
 * Meson, Ninja and a C compiler
 * Development files for GEGL 0.4 and GLib
 * GTK 3 development files (optional, needed for [re-editing from the fx list](#re-editing-from-the-fx-list))
-* OpenMP (optional, Linux; without it the preview uses one core). Windows does not need it.
 
 On Arch or CachyOS:
 
@@ -89,7 +88,7 @@ meson setup build
 ninja -C build
 ```
 
-The build produces `perspective-warp.dll`. OpenMP is turned off on Windows, because GIMP for Windows does not ship `libgomp-1.dll`; the preview is multi-threaded through the Windows thread pool instead. Close GIMP before replacing the DLL. It goes in `%LOCALAPPDATA%\gegl-0.4\plug-ins\`, and the script goes in your GIMP `plug-ins\perspective-warp\` folder. The Windows build has been tested.
+The build produces `perspective-warp.dll`. Close GIMP before replacing the DLL. It goes in `%LOCALAPPDATA%\gegl-0.4\plug-ins\`, and the script goes in your GIMP `plug-ins\perspective-warp\` folder. The Windows build has been tested.
 
 ## Controls
 
